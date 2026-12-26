@@ -2,6 +2,7 @@
 // toujours occupé, attendait un cœur un tiers du temps pendant que l'autre restait à moitié libre.
 //   MKDS_HILOS=0  rien (le noyau décide)       1  jeu sur le cœur 1, les autres sur le 0
 //              2  jeu fixé sur le cœur 1, les autres libres mais moins prioritaires
+//              4  comme 2, assemblage et écran (courts, attendus) avant le dessin 3D     5  idem, mais sur le cœur 0
 //              3  comme 1, mais une bande de la 3D peut aussi aller sur le cœur 1     9  essai : change toutes les 5 s
 #define _GNU_SOURCE
 #include <sched.h>
@@ -10,7 +11,7 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#define DEFECTO 2
+#define DEFECTO 4
 static int tid[16], papel[16], n;  // papel : 0 jeu, 1 assemblage 2D, 2 écran, 3 bande 0, 4 bande 1, 5 préparation 3D
 
 static void aplica(int modo) {
@@ -19,6 +20,10 @@ static void aplica(int modo) {
         if (modo == 1) { cpus = p ? 1 : 2; nice = 0; }
         if (modo == 2) { cpus = p ? 3 : 2; nice = p ? 10 : -5; }
         if (modo == 3) { cpus = p == 4 ? 3 : p ? 1 : 2; nice = p == 4 ? 5 : 0; }
+        if (modo == 4 || modo == 5) {
+            int corto = p == 1 || p == 2;
+            cpus = !p ? 2 : corto && modo == 5 ? 1 : 3; nice = !p ? -5 : corto ? 0 : 10;
+        }
         cpu_set_t s; CPU_ZERO(&s);
         for (int k = 0; k < 2; k++) if (cpus >> k & 1) CPU_SET(k, &s);
         sched_setaffinity(tid[i], sizeof s, &s);

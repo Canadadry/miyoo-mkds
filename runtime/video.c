@@ -825,6 +825,7 @@ static HANDLE ev_foto;
 static volatile LONG montando;
 volatile double g_monta_ms, g_inter_ms, g_monta_max;  // MKDS_MIDE: cuánto tarda el montaje de cada fotograma
 volatile int g_monta_n, g_fotos_saltadas;
+volatile uint32_t g_mont_cpu, g_mont_real, g_mont_n;  // Miyoo: montajes, su tiempo de cálculo y el que pasa de verdad (us)
 
 static uint8_t *a_foto(uint8_t *p) {  // un puntero a la VRAM de verdad -> el mismo sitio en la foto
     if (!p) return NULL;
@@ -890,7 +891,17 @@ static DWORD WINAPI hilo_monta(LPVOID arg) {
         c3_act = foto.c3; a3_act = foto.a3; c3hd_act = foto.c3hd; a3hd_act = foto.a3hd;
         LARGE_INTEGER m0, m1, m2;
         QueryPerformanceCounter(&m0);
+#ifdef MIYOO
+        struct timespec c0, c1, r0, r1;
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0); clock_gettime(CLOCK_MONOTONIC, &r0);
+#endif
         monta(foto.io, foto.pal, foto.oam, &foto.t, arriba, abajo);
+#ifdef MIYOO
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1); clock_gettime(CLOCK_MONOTONIC, &r1);
+        g_mont_cpu += (uint32_t)((c1.tv_sec - c0.tv_sec) * 1000000 + (c1.tv_nsec - c0.tv_nsec) / 1000);
+        g_mont_real += (uint32_t)((r1.tv_sec - r0.tv_sec) * 1000000 + (r1.tv_nsec - r0.tv_nsec) / 1000);
+        g_mont_n++;
+#endif
         QueryPerformanceCounter(&m1);
         // imágenes intermedias entre el fotograma anterior y este, repartidas en el tiempo; luego este
         int ns = gx_nsub(foto.ind), e = video_escala();

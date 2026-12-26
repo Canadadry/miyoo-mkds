@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -44,7 +45,7 @@ static uint32_t intermedia[DW * DH * 2];
 static SDL_Surface *pantalla;
 static volatile int disposicion, principal, modo_lapiz;  // principal : 0 écran du haut, 1 celui du bas
 static volatile int cur_x = 128, cur_y = 96, cambio = 3; // cambio : images à effacer entièrement
-static uint64_t presentadas, us_presenta;
+static uint64_t presentadas, us_presenta, us_copia, us_puce, us_libre, us_pan, sin_ver;  // sin_ver : remplacées avant d'être affichées
 
 int64_t ventana_reloj(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
 
@@ -154,7 +155,97 @@ static void pinta_menu(void) {
     texto(x + 26, y + 24 + M_N * 36, aviso, 0xFFE060);
 }
 
+static uint64_t us_ahora(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
+}
+
+// ---- trois pages d'écran ----
+// SDL_Flip attend le rafraîchissement de l'écran : une image prête un peu trop tard perdait un tour entier, et la
+// suivante ne pouvait pas commencer. Ici un fil ne fait que cette attente et le dessin continue dans une troisième page.
+// MKDS_TRIPLE=0, ou pas assez de mémoire d'écran : SDL_Flip comme avant.
+static struct {
+    int vale, fd, visible, cola, va;     // cola : page finie, pas encore prise ; va : page en train de passer (-1 : aucune)
+    volatile int fin;
+    uint8_t *mem; struct fb_var_screeninfo v, antes;
+    pthread_mutex_t m; pthread_cond_t c;
+} tri = {.fd = -1, .cola = -1, .va = -1, .m = PTHREAD_MUTEX_INITIALIZER, .c = PTHREAD_COND_INITIALIZER};
+
+static void *hilo_pasa(void *p) {
+    (void)p;
+    hilo_apunta(2);
+    for (;;) {
+        pthread_mutex_lock(&tri.m);
+        while (tri.cola < 0) pthread_cond_wait(&tri.c, &tri.m);
+        int q = tri.va = tri.cola; tri.cola = -1;
+        pthread_mutex_unlock(&tri.m);
+        if (tri.fin) return NULL;
+        uint64_t t0 = us_ahora();
+        tri.v.yoffset = (uint32_t)q * tri.v.yres;
+        ioctl(tri.fd, FBIOPAN_DISPLAY, &tri.v);
+        us_pan += us_ahora() - t0;
+        pthread_mutex_lock(&tri.m);
+        tri.visible = q; tri.va = -1;
+        pthread_cond_broadcast(&tri.c);
+        pthread_mutex_unlock(&tri.m);
+    }
+}
+
+static void tri_inicia(void) {
+    if (getenv("MKDS_TRIPLE") && !atoi(getenv("MKDS_TRIPLE"))) return;
+    struct fb_fix_screeninfo f;
+    const char *err = "pas de /dev/fb0";
+    int fd = open("/dev/fb0", O_RDWR), puesto = 0;
+    if (fd < 0) goto no;
+    err = "configuration inattendue";
+    if (ioctl(fd, FBIOGET_VSCREENINFO, &tri.v) || ioctl(fd, FBIOGET_FSCREENINFO, &f)) goto no;
+    tri.antes = tri.v;
+    if ((int)tri.v.xres != pantalla->w || (int)tri.v.yres != pantalla->h || tri.v.bits_per_pixel != 32 || f.line_length != pantalla->pitch) goto no;
+    err = "mémoire d'écran trop petite";
+    size_t n = (size_t)f.line_length * tri.v.yres * 3;
+    if (n > f.smem_len) goto no;
+    err = "trois pages refusées";
+    if (tri.v.yres_virtual < tri.v.yres * 3) {
+        tri.v.yres_virtual = tri.v.yres * 3; tri.v.yoffset = 0;
+        puesto = 1;
+        if (ioctl(fd, FBIOPUT_VSCREENINFO, &tri.v) || ioctl(fd, FBIOGET_VSCREENINFO, &tri.v) ||
+            ioctl(fd, FBIOGET_FSCREENINFO, &f) || tri.v.yres_virtual < tri.v.yres * 3 || (int)tri.v.yres != pantalla->h ||
+            f.line_length != pantalla->pitch) goto no;
+    }
+    tri.mem = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (tri.mem == MAP_FAILED) goto no;
+    memset(tri.mem, 0, n);
+    tri.fd = fd; tri.visible = (int)(tri.v.yoffset / tri.v.yres);
+    pthread_t t;
+    if (pthread_create(&t, NULL, hilo_pasa, NULL)) goto no;
+    tri.vale = 1;
+    fprintf(stderr, "[ventana] trois pages d'écran\n");
+    return;
+no:
+    if (puesto) ioctl(fd, FBIOPUT_VSCREENINFO, &tri.antes);
+    if (fd >= 0) close(fd);
+    fprintf(stderr, "[ventana] deux pages d'écran (%s)\n", err);
+}
+
+static void tri_elige(void) {  // la page libre où dessiner ; attend s'il n'y en a pas
+    pthread_mutex_lock(&tri.m);
+    while (tri.cola >= 0) pthread_cond_wait(&tri.c, &tri.m);  // une seule image d'avance : pas de retard en plus
+    int q = 0;
+    while (q == tri.visible || q == tri.va) q++;
+    pthread_mutex_unlock(&tri.m);
+    pantalla->pixels = tri.mem + (size_t)q * pantalla->pitch * pantalla->h;
+}
+static void tri_pasa(void) {
+    pthread_mutex_lock(&tri.m);
+    tri.cola = (int)(((uint8_t *)pantalla->pixels - tri.mem) / ((size_t)pantalla->pitch * pantalla->h));
+    pthread_cond_broadcast(&tri.c);
+    pthread_mutex_unlock(&tri.m);
+}
+
 static void presenta(const uint32_t *px) {
+    uint64_t t0 = us_ahora(), t1;
+    if (tri.vale) tri_elige();
+    us_libre += (t1 = us_ahora()) - t0;
     int W = pantalla->w, H = pantalla->h;
     int pr = modo_lapiz ? 1 : principal;  // on ne touche que l'écran du bas : il passe devant
     int a = pr, b = !pr;
@@ -168,18 +259,24 @@ static void presenta(const uint32_t *px) {
     if (SDL_MUSTLOCK(pantalla)) SDL_LockSurface(pantalla);
     if (cambio) { memset(pantalla->pixels, 0, (size_t)pantalla->pitch * H); cambio--; }
     if (gfx.vale) memcpy(gfx.src, px, DW * DH * 2 * 4);
+    us_copia += (t0 = us_ahora()) - t1;
     pinta_pantalla(px, a, ra);
     if (disposicion == 0 && !modo_lapiz) rb = (Rect){ra.x + ra.w - DW * 3 / 4 - 8, ra.y + ra.h - DH * 3 / 4 - 8, DW * 3 / 4, DH * 3 / 4};
     if (rb.w) pinta_pantalla(px, b, rb);
     if (modo_lapiz) cruz(disposicion == 3 ? rb : ra);
     if (menu_abierto) pinta_menu();
     if (SDL_MUSTLOCK(pantalla)) SDL_UnlockSurface(pantalla);
+    us_puce += (t1 = us_ahora()) - t0;
+    if (tri.vale) { tri_pasa(); return; }
     SDL_Flip(pantalla);
+    us_pan += us_ahora() - t1;
 }
 
 static void *hilo_pinta(void *p) {
     (void)p;
     hilo_apunta(2);
+    tri_inicia();
+    if (tri.vale) tri_elige();
     gfx_inicia();
     for (;;) {
         pthread_mutex_lock(&m_marcos);
@@ -205,10 +302,12 @@ static void *hilo_pinta(void *p) {
 // Un processus qui se termine sur la page 2 du framebuffer laisse le menu de la console dessiner dans une
 // page qu'on ne voit pas : on revient à la page 1 (même précaution que miyoo64).
 static void restaura_fb(void) {
+    tri.fin = 1;
     int fd = open("/dev/fb0", O_RDWR);
     if (fd < 0) return;
     struct fb_var_screeninfo v;
     if (!ioctl(fd, FBIOGET_VSCREENINFO, &v) && v.yoffset) { v.yoffset = 0; ioctl(fd, FBIOPAN_DISPLAY, &v); }
+    if (tri.vale) { tri.antes.yoffset = 0; ioctl(fd, FBIOPUT_VSCREENINFO, &tri.antes); }
     close(fd);
 }
 static void al_terminar(int s) { (void)s; restaura_fb(); _exit(0); }
@@ -252,6 +351,7 @@ void ventana_muestra_en(const uint32_t *arriba, const uint32_t *abajo, int64_t t
     memcpy(m + DW * DH, abajo, DW * DH * 4);
     pthread_mutex_lock(&m_marcos);
     int t = i_escribe; i_escribe = i_listo; i_listo = t;
+    sin_ver += (uint64_t)nuevo;
     nuevo = 1;
     pthread_cond_signal(&c_marcos);
     pthread_mutex_unlock(&m_marcos);
@@ -452,6 +552,21 @@ void ventana_titulo_fps(int fps, int fps3d) {  // chaque seconde
     static uint64_t n0, us0;
     if (log) fprintf(stderr, "[fps] jeu %d, 3D %d, écran %d (%.1f ms par image)\n", fps, fps3d, (int)(n - n0),
                      n > n0 ? (double)(us - us0) / 1000.0 / (double)(n - n0) : 0.0);
+    if (log) {
+        extern volatile uint32_t g_mont_cpu, g_mont_real, g_mont_n;
+        static uint32_t c, r, k; uint32_t c2 = g_mont_cpu, r2 = g_mont_real, k2 = g_mont_n;
+        if (k2 != k) fprintf(stderr, "[montage] %u images, %.1f ms dont %.1f de calcul\n", k2 - k, (r2 - r) / 1000.0 / (k2 - k), (c2 - c) / 1000.0 / (k2 - k));
+        c = c2; r = r2; k = k2;
+    }
+    if (log && n > n0) {  // où passe le temps de l'affichage, en ms par image
+        extern volatile int g_fotos_saltadas;
+        static uint64_t a[5]; static int f0;
+        uint64_t b[5] = {us_libre, us_copia, us_puce, us_pan, sin_ver}; int fs = g_fotos_saltadas;
+        double d = 1000.0 * (double)(n - n0);
+        fprintf(stderr, "[écran] page %.1f, copie %.1f, puce %.1f, bascule %.1f ; %d jamais vues, %d non assemblées\n", (double)(b[0] - a[0]) / d,
+                (double)(b[1] - a[1]) / d, (double)(b[2] - a[2]) / d, (double)(b[3] - a[3]) / d, (int)(b[4] - a[4]), fs - f0);
+        memcpy(a, b, sizeof a); f0 = fs;
+    }
     n0 = n; us0 = us;
 }
 
