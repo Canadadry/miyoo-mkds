@@ -1,0 +1,283 @@
+// Couche Miyoo Mini / Mini Plus / Mini Flip : écran, boutons et stylet avec le SDL 1.2 de la console
+// (il passe par MI_GFX et tourne l'image lui-même). Remplace ventana_sdl.c, menu.cpp, repeticion.c,
+// microfono.c, discord.c et gpu3d_gl.c.
+//
+// Boutons :  croix, A, B, X, Y, Start, Select = ceux de la DS     L1 / R1 = L / R
+//            R2 = échanger les écrans       L2 = mode stylet (croix = déplacer, A = toucher)
+//            MENU = disposition suivante    MENU + START = quitter
+// Dispositions (MKDS_DISPOSICION=0..3) : 0 un écran + l'autre en médaillon, 1 un seul écran,
+//            2 grand + petit côte à côte, 3 les deux empilés
+#include "../runtime/compat.h"
+#include <SDL/SDL.h>
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+
+#define DW 256
+#define DH 192
+
+volatile uint16_t g_keyinput = 0x3FF, g_keyxy = 3;
+volatile int g_lapiz, g_lapiz_x, g_lapiz_y;
+volatile uint16_t g_guion_in = 0x3FF, g_guion_xy = 3;  // script de test (MKDS_GUION, ds.c)
+
+// ---- images : trois tampons ; le jeu écrit, le fil d'affichage prend toujours la plus récente ----
+typedef struct { uint32_t px[DW * DH * 2]; } Marco;
+static Marco marcos[3];
+static int i_escribe = 0, i_listo = 1, i_viendo = 2, nuevo;
+static pthread_mutex_t m_marcos = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t c_marcos = PTHREAD_COND_INITIALIZER;
+static uint32_t ultimo[DW * DH * 2];  // pour les captures (tests seulement)
+static int oculto, con_capturas;
+static uint32_t intermedia[DW * DH * 2];
+
+static SDL_Surface *pantalla;
+static volatile int disposicion, principal, modo_lapiz;  // principal : 0 écran du haut, 1 celui du bas
+static volatile int cur_x = 128, cur_y = 96, cambio = 3; // cambio : images à effacer entièrement
+static uint64_t presentadas, us_presenta;
+
+int64_t ventana_reloj(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
+
+typedef struct { int x, y, w, h; } Rect;
+
+// écran DS -> rectangle, au plus proche voisin ; les lignes répétées sont recopiées
+static void pinta(const uint32_t *src, Rect r) {
+    static uint16_t mapa[1280];
+    static int mapa_w;
+    if (r.w <= 0 || r.w > 1280) return;
+    if (mapa_w != r.w) {
+        for (int x = 0; x < r.w; x++) mapa[x] = (uint16_t)((x * 2 + 1) * DW / (r.w * 2));
+        mapa_w = r.w;
+    }
+    int antes = -1;
+    uint8_t *base = (uint8_t *)pantalla->pixels + r.y * pantalla->pitch + r.x * 4;
+    for (int y = 0; y < r.h; y++) {
+        uint32_t *d = (uint32_t *)(base + y * pantalla->pitch);
+        int sy = (y * 2 + 1) * DH / (r.h * 2);
+        if (sy == antes) { memcpy(d, (uint8_t *)d - pantalla->pitch, (size_t)r.w * 4); continue; }
+        antes = sy;
+        const uint32_t *s = src + sy * DW;
+        __builtin_prefetch(s + DW);
+        for (int x = 0; x < r.w; x++) d[x] = s[mapa[x]];
+    }
+}
+
+static Rect encaja(int x, int y, int w, int h) {  // le plus grand 4:3 centré
+    Rect r = {x, y, w, h};
+    if (w * 3 > h * 4) r.w = h * 4 / 3; else r.h = w * 3 / 4;
+    r.x += (w - r.w) / 2;
+    r.y += (h - r.h) / 2;
+    return r;
+}
+
+static void cruz(Rect r) {  // le curseur du stylet
+    int cx = r.x + (cur_x * 2 + 1) * r.w / (DW * 2), cy = r.y + (cur_y * 2 + 1) * r.h / (DH * 2);
+    for (int k = -9; k <= 9; k++)
+        for (int g = -1; g <= 1; g++) {
+            uint32_t c = g_lapiz ? 0xFFFF40 : g ? 0x000000 : 0xFFFFFF;
+            int x[2] = {cx + k, cx + g}, y[2] = {cy + g, cy + k};
+            for (int j = 0; j < 2; j++)
+                if (x[j] >= 0 && x[j] < pantalla->w && y[j] >= 0 && y[j] < pantalla->h)
+                    ((uint32_t *)((uint8_t *)pantalla->pixels + y[j] * pantalla->pitch))[x[j]] = c;
+        }
+}
+
+static void presenta(const uint32_t *px) {
+    int W = pantalla->w, H = pantalla->h;
+    int pr = modo_lapiz ? 1 : principal;  // on ne touche que l'écran du bas : il passe devant
+    const uint32_t *a = px + pr * DW * DH, *b = px + !pr * DW * DH;
+    Rect ra, rb = {0, 0, 0, 0};
+    switch (disposicion) {
+    case 2: rb = (Rect){W - DW, H - DH, DW, DH}; ra = encaja(0, 0, W - DW, H); break;
+    case 3: ra = encaja(0, 0, W, H / 2); rb = encaja(0, H / 2, W, H / 2);
+            a = px; b = px + DW * DH; pr = 0; break;
+    default: ra = encaja(0, 0, W, H);
+    }
+    if (SDL_MUSTLOCK(pantalla)) SDL_LockSurface(pantalla);
+    if (cambio) { memset(pantalla->pixels, 0, (size_t)pantalla->pitch * H); cambio--; }
+    pinta(a, ra);
+    if (disposicion == 0 && !modo_lapiz) rb = (Rect){ra.x + ra.w - DW * 3 / 4 - 8, ra.y + ra.h - DH * 3 / 4 - 8, DW * 3 / 4, DH * 3 / 4};
+    if (rb.w) pinta(b, rb);
+    if (modo_lapiz) cruz(disposicion == 3 ? rb : ra);
+    if (SDL_MUSTLOCK(pantalla)) SDL_UnlockSurface(pantalla);
+    SDL_Flip(pantalla);
+}
+
+static void *hilo_pinta(void *p) {
+    (void)p;
+    for (;;) {
+        pthread_mutex_lock(&m_marcos);
+        while (!nuevo) pthread_cond_wait(&c_marcos, &m_marcos);
+        int t = i_viendo; i_viendo = i_listo; i_listo = t;
+        nuevo = 0;
+        pthread_mutex_unlock(&m_marcos);
+        int64_t t0 = ventana_reloj();
+        presenta(marcos[i_viendo].px);
+        LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+        us_presenta += (uint64_t)((ventana_reloj() - t0) * 1000000 / f.QuadPart);
+        presentadas++;
+    }
+    return NULL;
+}
+
+// Un processus qui se termine sur la page 2 du framebuffer laisse le menu de la console dessiner dans une
+// page qu'on ne voit pas : on revient à la page 1 (même précaution que miyoo64).
+static void restaura_fb(void) {
+    int fd = open("/dev/fb0", O_RDWR);
+    if (fd < 0) return;
+    struct fb_var_screeninfo v;
+    if (!ioctl(fd, FBIOGET_VSCREENINFO, &v) && v.yoffset) { v.yoffset = 0; ioctl(fd, FBIOPAN_DISPLAY, &v); }
+    close(fd);
+}
+static void al_terminar(int s) { (void)s; restaura_fb(); _exit(0); }
+
+void ventana_inicia(void) {
+    oculto = getenv("MKDS_OCULTO") != NULL;
+    con_capturas = getenv("MKDS_CAPTURA") != NULL;
+    const char *d = getenv("MKDS_DISPOSICION");
+    if (d) disposicion = atoi(d) & 3;
+    if (oculto) return;
+    int w = 640, h = 480, fd = open("/dev/fb0", O_RDONLY);
+    if (fd >= 0) {
+        struct fb_var_screeninfo v;
+        if (!ioctl(fd, FBIOGET_VSCREENINFO, &v) && v.xres >= 640 && v.yres >= 480) { w = (int)v.xres; h = (int)v.yres; }
+        close(fd);
+    }
+    if (SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "[ventana] SDL : %s\n", SDL_GetError()); exit(1); }
+    SDL_ShowCursor(SDL_DISABLE);
+    pantalla = SDL_SetVideoMode(w, h, 32, SDL_HWSURFACE | SDL_DOUBLEBUF);
+    if (!pantalla) pantalla = SDL_SetVideoMode(640, 480, 32, SDL_HWSURFACE | SDL_DOUBLEBUF);
+    if (!pantalla) { fprintf(stderr, "[ventana] pas d'écran : %s\n", SDL_GetError()); exit(1); }
+    fprintf(stderr, "[ventana] %dx%d, %d bpp, pitch %d\n", pantalla->w, pantalla->h, pantalla->format->BitsPerPixel, pantalla->pitch);
+    atexit(restaura_fb);
+    signal(SIGTERM, al_terminar);
+    pthread_t t;
+    pthread_create(&t, NULL, hilo_pinta, NULL);
+}
+
+void ventana_muestra_en(const uint32_t *arriba, const uint32_t *abajo, int64_t ts) {
+    (void)ts;
+    if (con_capturas) { memcpy(ultimo, arriba, DW * DH * 4); memcpy(ultimo + DW * DH, abajo, DW * DH * 4); }
+    if (oculto) return;
+    uint32_t *m = marcos[i_escribe].px;  // seul l'appelant touche à ce tampon
+    memcpy(m, arriba, DW * DH * 4);
+    memcpy(m + DW * DH, abajo, DW * DH * 4);
+    pthread_mutex_lock(&m_marcos);
+    int t = i_escribe; i_escribe = i_listo; i_listo = t;
+    nuevo = 1;
+    pthread_cond_signal(&c_marcos);
+    pthread_mutex_unlock(&m_marcos);
+}
+void ventana_muestra(const uint32_t *arriba, const uint32_t *abajo) { ventana_muestra_en(arriba, abajo, 0); }
+// images intermédiaires (plus de 60 i/s) : jamais sur la Miyoo
+uint32_t *ventana_reserva_intermedia(void) { return intermedia; }
+void ventana_publica_intermedia(int64_t ts) { (void)ts; }
+
+// ---- boutons ----------------------------------------------------------------
+static uint16_t tec_in = 0x3FF, tec_xy = 3;
+static int menu_pulsado, menu_usado;
+
+static void tecla(int k, int pulsada) {
+    int bit = -1, xy = -1;
+    switch (k) {
+    case SDLK_SPACE: bit = 0; break;      // A
+    case SDLK_LCTRL: bit = 1; break;      // B
+    case SDLK_RCTRL: bit = 2; break;      // Select
+    case SDLK_RETURN: bit = 3; break;     // Start
+    case SDLK_RIGHT: bit = 4; break;
+    case SDLK_LEFT: bit = 5; break;
+    case SDLK_UP: bit = 6; break;
+    case SDLK_DOWN: bit = 7; break;
+    case SDLK_t: bit = 8; break;          // R1
+    case SDLK_e: bit = 9; break;          // L1
+    case SDLK_LSHIFT: xy = 0; break;      // X
+    case SDLK_LALT: xy = 1; break;        // Y
+    case SDLK_BACKSPACE: if (pulsada) { principal = !principal; cambio = 3; } return;     // R2
+    case SDLK_TAB: if (pulsada) { modo_lapiz = !modo_lapiz; cambio = 3; } return;         // L2
+    case SDLK_ESCAPE:                                                                      // MENU
+        if (pulsada) menu_usado = 0;
+        else if (menu_pulsado && !menu_usado) { disposicion = (disposicion + 1) & 3; cambio = 3; }
+        menu_pulsado = pulsada;
+        return;
+    }
+    if (menu_pulsado && pulsada) {
+        menu_usado = 1;
+        if (bit == 3) { fprintf(stderr, "[ventana] MENU + START : fin\n"); exit(0); }
+    }
+    if (bit >= 0) tec_in = (uint16_t)(pulsada ? tec_in & ~(1u << bit) : tec_in | 1u << bit);
+    if (xy >= 0) tec_xy = (uint16_t)(pulsada ? tec_xy & ~(1u << xy) : tec_xy | 1u << xy);
+}
+
+void ventana_mensajes(void) {  // une fois par image du jeu
+    if (!oculto) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_QUIT) exit(0);
+            if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) tecla(e.key.keysym.sym, e.type == SDL_KEYDOWN);
+        }
+    }
+    uint16_t in = tec_in;
+    static int tocaba;
+    if (modo_lapiz) {
+        static int n;  // accélère quand on garde la croix enfoncée
+        int dx = !(in & 16) - !(in & 32), dy = !(in & 128) - !(in & 64);
+        n = dx || dy ? n + 1 : 0;
+        int v = n > 20 ? 4 : n > 8 ? 2 : 1;
+        cur_x += dx * v; cur_y += dy * v;
+        if (cur_x < 0) cur_x = 0;
+        if (cur_x > DW - 1) cur_x = DW - 1;
+        if (cur_y < 0) cur_y = 0;
+        if (cur_y > DH - 1) cur_y = DH - 1;
+        g_lapiz_x = cur_x; g_lapiz_y = cur_y;
+        g_lapiz = tocaba = !(in & 1);
+        in |= 0xF1;  // croix et A : pour le stylet, pas pour le jeu
+    } else if (tocaba) g_lapiz = tocaba = 0;
+    g_keyinput = in & g_guion_in;
+    g_keyxy = tec_xy & g_guion_xy;
+}
+
+void ventana_titulo_fps(int fps, int fps3d) {  // chaque seconde
+    static int log = -1;
+    if (log < 0) log = getenv("MKDS_FPS_LOG") != NULL;
+    uint64_t n = presentadas, us = us_presenta;
+    static uint64_t n0, us0;
+    if (log) fprintf(stderr, "[fps] jeu %d, 3D %d, écran %d (%.1f ms par image)\n", fps, fps3d, (int)(n - n0),
+                     n > n0 ? (double)(us - us0) / 1000.0 / (double)(n - n0) : 0.0);
+    n0 = n; us0 = us;
+}
+
+void ventana_guarda_bmp(const char *ruta) {
+    FILE *f = fopen(ruta, "wb");
+    if (!f) return;
+    uint8_t cab[54] = {'B', 'M'};
+    uint32_t v[] = {54 + sizeof ultimo, 0, 54, 40, DW, (uint32_t)-(DH * 2), 1 | 32 << 16};  // hauteur négative : de haut en bas
+    memcpy(cab + 2, v, sizeof v);
+    fwrite(cab, 1, 54, f);
+    fwrite(ultimo, 1, sizeof ultimo, f);
+    fclose(f);
+}
+
+void ventana_usa_hilo_principal(int si) { (void)si; }
+void ventana_hilo_principal(void) { for (;;) pause(); }
+
+// ---- ce que la Miyoo n'a pas ------------------------------------------------
+int gl3d_pinta(const void *l, int n, int t, const uint8_t *io, int w, uint16_t *c, uint8_t *a, int an, int al) {
+    (void)l; (void)n; (void)t; (void)io; (void)w; (void)c; (void)a; (void)an; (void)al;
+    return 0;  // pas de GPU : gpu3d.c dessine avec le processeur
+}
+volatile int g_suavizado;
+void repe_audio(const int16_t *m, int n) { (void)m; (void)n; }  // les replays prenaient 177 Mo
+void mic_pon(int si, int g) { (void)si; (void)g; }
+void mic_pc_abre(void) {}
+void mic_pc_cierra(void) {}
+int16_t mic_pc_muestra(void) { return 0; }
+void discord_inicia(void) {}
+void discord_pon(int si) { (void)si; }
+void discord_ver(int c, int v, int p) { (void)c; (void)v; (void)p; }

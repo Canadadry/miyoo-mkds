@@ -1,0 +1,6 @@
+{
+	"label": "Mario Kart DS",
+	"icon": "icon.png",
+	"launch": "launch.sh",
+	"description": "DS Kart Recompiled (test)"
+}
