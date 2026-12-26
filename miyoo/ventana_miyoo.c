@@ -123,6 +123,12 @@ static void *hilo_pinta(void *p) {
         LARGE_INTEGER f; QueryPerformanceFrequency(&f);
         us_presenta += (uint64_t)((ventana_reloj() - t0) * 1000000 / f.QuadPart);
         presentadas++;
+        static const char *foto; static int mirado;  // tests : MKDS_PANTALLA="x%05d.bmp", l'écran agrandi
+        if (!mirado) { foto = getenv("MKDS_PANTALLA"); mirado = 1; }
+        if (foto && presentadas % 300 == 0) {
+            char n[256]; snprintf(n, sizeof n, foto, (int)presentadas);
+            SDL_SaveBMP(pantalla, n);
+        }
     }
     return NULL;
 }
@@ -150,6 +156,8 @@ void ventana_inicia(void) {
         if (!ioctl(fd, FBIOGET_VSCREENINFO, &v) && v.xres >= 640 && v.yres >= 480) { w = (int)v.xres; h = (int)v.yres; }
         close(fd);
     }
+    const char *pn = getenv("MKDS_PANEL");  // tests : "752x560"
+    if (pn) sscanf(pn, "%dx%d", &w, &h);
     if (SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "[ventana] SDL : %s\n", SDL_GetError()); exit(1); }
     SDL_ShowCursor(SDL_DISABLE);
     pantalla = SDL_SetVideoMode(w, h, 32, SDL_HWSURFACE | SDL_DOUBLEBUF);

@@ -16,6 +16,7 @@ GOV=/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
 AVANT=$(cat $GOV 2>/dev/null)
 echo performance > $GOV 2>/dev/null
 [ "$(cat /sys/devices/system/cpu/cpu1/online 2>/dev/null)" = 0 ] && echo 1 > /sys/devices/system/cpu/cpu1/online
+export MKDS_IDIOMA=2   # 1 anglais, 2 français, 3 allemand, 4 italien, 5 espagnol
 export MKDS_FPS=60 MKDS_ESCALA=1 MKDS_FPS_LOG=1 MKDS_MIDE=1   # mesures dans log.txt (version de test)
 { date; uname -a; free; } > log.txt 2>&1
 ./mkds >> log.txt 2>&1 &

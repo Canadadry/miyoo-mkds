@@ -12,8 +12,8 @@ ls runtime/*.c miyoo/*.c | grep -v -e /ventana.c -e /ventana_sdl.c -e /gpu3d_gl.
 echo "runtime compilé"
 [ "$1" = lie ] || exit 0
 clang $CIBLE -fuse-ld=lld -B$GCC -L$GCC -L$TC/libc/usr/lib -L$TC/libc/lib -Wl,--gc-sections -Wl,--allow-shlib-undefined \
-    -o build/miyoo/mkds build/miyoo/*/*.o -lSDL -lpthread -lm -ldl
-llvm-strip -o build/miyoo/mkds.strip build/miyoo/mkds
-ls -la build/miyoo/mkds build/miyoo/mkds.strip; llvm-readelf -d build/miyoo/mkds.strip | grep NEEDED
-llvm-size build/miyoo/mkds.strip
-llvm-readelf --dyn-syms build/miyoo/mkds.strip | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+    -o build/miyoo/mkds.elf build/miyoo/*/*.o -lSDL -lpthread -lm -ldl
+llvm-strip -o build/miyoo/mkds.bin build/miyoo/mkds.elf
+ls -la build/miyoo/mkds.elf build/miyoo/mkds.bin; llvm-readelf -d build/miyoo/mkds.bin | grep NEEDED
+llvm-size build/miyoo/mkds.bin
+llvm-readelf --dyn-syms build/miyoo/mkds.bin | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
