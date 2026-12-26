@@ -64,8 +64,25 @@ uint32_t ds_arm9_reg(int r) { return r == 16 ? g_cpu9.func : g_cpu9.r[r & 15]; }
 static uint64_t ahora(void) {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
+#ifdef MIYOO  // frec = 1000000000: con enteros (la división y las conversiones de 64 bits son funciones lentas aquí)
+    uint64_t ns = (uint64_t)(t.QuadPart - t0.QuadPart);
+    const uint32_t k = (uint32_t)(RELOJ / 1e9 * 4294967296.0 + 0.5);
+    return (ns >> 32) * k + (((ns & 0xFFFFFFFFu) * k) >> 32);
+#endif
     return (uint64_t)((double)(t.QuadPart - t0.QuadPart) * RELOJ / (double)frec.QuadPart);
 }
+
+// a / b cuando a crece poco a poco: se parte del cociente anterior y basta una división de 32 bits (o ninguna)
+typedef struct { uint64_t q, base; uint32_t b; } Div;  // base = q * b
+static inline uint64_t divide(Div *d, uint64_t a, uint32_t b) {
+    uint64_t r = a - d->base;
+    if (d->b == b && r < b) return d->q;
+    if (d->b == b && !(r >> 32)) d->q += (uint32_t)r / b;
+    else { d->q = a / b; d->b = b; }
+    d->base = d->q * b;
+    return d->q;
+}
+static Div div_fot, div_ms, div_tm[2][4], div_cas[2][4];
 
 static uint32_t reg32(Hw *h, uint32_t a) { uint32_t v; memcpy(&v, h->io + (a & 0xFFFF), 4); return v; }
 static void pon_reg32(Hw *h, uint32_t a, uint32_t v) { memcpy(h->io + (a & 0xFFFF), &v, 4); }
@@ -91,22 +108,23 @@ static int mide = -1;
 static uint64_t m_desb[2][4], m_perd[2][4], m_aten[2][4], m_hueco7, m_hueco7_max, m_vuelta7, m_turnos[2], m_video, m_video_max, m_seg_video, m_seg_video_max;
 
 // ---- temporizadores --------------------------------------------------------
-static const int prescaler[4] = {1, 64, 256, 1024};
+static const int prescaler_bits[4] = {0, 6, 8, 10};  // 1, 64, 256, 1024
 
 static uint64_t tm_ticks(Hw *h, int n, uint64_t t) {
     uint16_t ctl = h->tm[n].ctl;
     if (!(ctl & 0x80)) return 0;
     if ((ctl & 4) && n > 0) {  // en cascada: cuenta desbordes del anterior
         uint64_t p = 0x10000 - h->tm[n - 1].recarga;
-        return p ? tm_ticks(h, n - 1, t) / p : 0;
+        return p ? divide(&div_cas[h == &hw[1]][n], tm_ticks(h, n - 1, t), (uint32_t)p) : 0;
     }
-    return (t - h->tm[n].inicio) / prescaler[ctl & 3];
+    return (t - h->tm[n].inicio) >> prescaler_bits[ctl & 3];
 }
 
 static uint16_t tm_valor(Hw *h, int n, uint64_t t) {
     if (!(h->tm[n].ctl & 0x80)) return h->tm[n].recarga;
     uint64_t p = 0x10000 - h->tm[n].recarga;
-    return (uint16_t)(h->tm[n].recarga + tm_ticks(h, n, t) % p);
+    uint64_t k = tm_ticks(h, n, t);
+    return (uint16_t)(h->tm[n].recarga + (k - divide(&div_tm[h == &hw[1]][n], k, (uint32_t)p) * p));
 }
 
 static void tm_control(Hw *h, int n, uint16_t v, uint64_t t) {
@@ -238,11 +256,11 @@ static unsigned logica_antes;
 static uint64_t fase;  // MIYOO: lo que se ha adelantado la VBlank (adelanta_vblank)
 static void actualiza(void) {
     uint64_t t = ahora();
-    uint64_t frame = (t + fase) / CICLOS_FRAME;
+    uint64_t frame = divide(&div_fot, t + fase, CICLOS_FRAME);
+    int linea = (int)((uint32_t)(t + fase - div_fot.base) / CICLOS_LINEA);
     mic_actualiza(t);
     extern void wifi_actualiza(uint64_t ms);
-    wifi_actualiza((uint64_t)(t * 1000 / RELOJ));
-    int linea = (int)(((t + fase) / CICLOS_LINEA) % LINEAS);
+    wifi_actualiza(divide(&div_ms, t, (uint32_t)(RELOJ / 1000 + 0.5)));
     if ((reg32(&hw[0], 0x04000600) >> 30) & 3) irq(0, 1u << 21);  // la FIFO 3D siempre está vacía
     for (int id = 0; id < 2; id++) {
         Hw *h = &hw[id];
@@ -258,7 +276,7 @@ static void actualiza(void) {
         for (int n = 0; n < 4; n++) {
             if (!(h->tm[n].ctl & 0x80)) continue;
             uint64_t p = 0x10000 - h->tm[n].recarga;
-            uint64_t d = tm_ticks(h, n, t) / p;
+            uint64_t d = divide(&div_tm[id][n], tm_ticks(h, n, t), (uint32_t)p);
             if (d > h->tm[n].desbordes) {
                 if (h->tm[n].ctl & 0x40) h->tm[n].pend += (uint32_t)(d - h->tm[n].desbordes);
                 if (h->tm[n].ctl & 0x40) m_desb[id][n] += d - h->tm[n].desbordes;
@@ -546,12 +564,15 @@ static int otro_puede(Cpu *c) {
     return o->fibra && (!o->parado || (o->ie & o->if_));
 }
 
+#ifdef MIYOO
+static void adelanta_vblank(void);
+#endif
 void cpu_tick(Cpu *c) {
     static int turno = 0;  // MKDS_TURNO para probar; con 20000 el ARM7 esperaba hasta 7 ms con el sonido pendiente
     if (!turno) turno = getenv("MKDS_TURNO") ? atoi(getenv("MKDS_TURNO")) : TURNO;
     c->ciclos = turno;
 #ifdef MIYOO  // el ARM9 espera (bucle de 01FF921C) a que una interrupción ponga una variable a 0: mirar más a menudo y ceder
-    if (c->func == 0x01FF921Cu && !c->id) { c->ciclos = 200; sched_yield(); }
+    if (c->func == 0x01FF921Cu && !c->id) { c->ciclos = 200; adelanta_vblank(); sched_yield(); }
 #endif
     actualiza();
     if (irq_lista(c->id)) entrega(c, 0);
@@ -1222,10 +1243,10 @@ static int registro_comun(int id, uint32_t a, uint32_t *v) {
     switch (a & ~3u) {
     case 0x04000004: {  // DISPSTAT + VCOUNT
         t = ahora() + fase;
-        int linea = (int)((t / CICLOS_LINEA) % LINEAS);
+        int linea = (int)((uint32_t)(t - divide(&div_fot, t, CICLOS_FRAME) * CICLOS_FRAME) / CICLOS_LINEA);
         int objetivo = (h->dispstat >> 8) | ((h->dispstat & 0x80) << 1);
         uint32_t ds = (h->dispstat & 0xFFB8) | (linea >= 192 && linea < 262 ? 1 : 0) |
-                      ((t % CICLOS_LINEA) > 1606 ? 2 : 0) | (linea == objetivo ? 4 : 0);
+                      (((uint32_t)(t - div_fot.base) % CICLOS_LINEA) > 1606 ? 2 : 0) | (linea == objetivo ? 4 : 0);
         *v = ds | ((uint32_t)linea << 16);
         return 1;
     }

@@ -164,7 +164,9 @@ static void copia_partida(void) {  // un état ancien remet aussi l'ancienne sau
 
 // Depuis le fil du jeu, à l'arrêt. Après une lecture, on « revient » de l'appel qui avait fait la sauvegarde.
 static int opera(const char *r, void (*f)(void)) {
-    ruta = r;
+    static char copia[64];  // r está en una pila que la lectura va a cambiar
+    snprintf(copia, sizeof copia, "%s", r);
+    ruta = copia;
     if (g_zonas_mal) return ESTADO_ERROR;
     int audio = SDL_WasInit(SDL_INIT_AUDIO) != 0;
     if (audio) SDL_LockAudio();

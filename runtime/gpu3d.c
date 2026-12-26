@@ -54,14 +54,19 @@ typedef struct {
     int n;                // vértices tras recortar (0 si queda fuera de la vista)
     uint32_t attr, teximage, pltt;
     int translucido;
-    Vert crudo[4];        // sin recortar: para las imágenes intermedias (MKDS_FPS)
+#ifdef MIYOO
+    Vert crudo[1];        // (sin imágenes intermedias no se usa)
+#else
+    Vert crudo[4];
+#endif
+    // crudo: sin recortar: para las imágenes intermedias (MKDS_FPS)
     int ncrudo;
 } Poli;
 
 #define MAX_POLIS 4096
-static Poli polis[2][MAX_POLIS];
-static int npolis[2], lista;  // lista = la que se está llenando (con los que quedan fuera de la vista)
-static int nvisibles[2];      // los que se ven (lo que cuenta la consola)
+static Poli polis[3][MAX_POLIS];
+static int npolis[3], lista;  // lista = la que se está llenando (con los que quedan fuera de la vista)
+static int nvisibles[3];      // los que se ven (lo que cuenta la consola)
 static int swap_pendiente, swap_param;
 static int salta;  // MIYOO: esta escena no se va a pintar (gx_vblank): sus vértices no se calculan
 
@@ -1375,12 +1380,30 @@ static void vuelca_escena(void) {
 }
 #endif
 
+#ifdef MIYOO
+// Una escena que llega mientras se pinta la anterior no se tira: espera aquí y se pinta en cuanto se acabe. Tirarla
+// dejaba parado el núcleo del dibujo hasta dos escenas después. Si llega otra más nueva, ocupa su sitio.
+static pthread_mutex_t m_pend = PTHREAD_MUTEX_INITIALIZER;
+static Trabajo pendiente;
+static int hay_pendiente, pintando;
+static int sigue_pendiente(void) {  // hilo de dibujo, al acabar una: 1 si ya tiene otra
+    pthread_mutex_lock(&m_pend);
+    int hay = hay_pendiente;
+    if (hay) { memcpy(&trabajo, &pendiente, sizeof trabajo); hay_pendiente = 0; }
+    else if (pintando) { pintando = 0; SetEvent(ev_libre); }
+    pthread_mutex_unlock(&m_pend);
+    return hay;
+}
+#endif
 static double ms_imagen;  // lo que tarda en pintarse una imagen (media móvil), para las intermedias
 
 static DWORD WINAPI hilo_render(LPVOID arg) {
     hilo_apunta(5);
     (void)arg;
     for (;;) {
+#ifdef MIYOO
+        if (!sigue_pendiente())
+#endif
         WaitForSingleObject(ev_trabajo, INFINITE);
         LARGE_INTEGER t0, t1, fr;
         QueryPerformanceCounter(&t0);
@@ -1446,7 +1469,9 @@ static DWORD WINAPI hilo_render(LPVOID arg) {
         salida_actual = otra;
         polis_ultima = npp;
         cont_frames++;
+#ifndef MIYOO  // (allí, al ver que no hay otra esperando: sigue_pendiente)
         SetEvent(ev_libre);
+#endif
     }
 }
 
@@ -1499,6 +1524,7 @@ int gx_en_captura(void) { return en_captura; }
 void gx_fin_captura(void) { en_captura = 0; }
 #ifdef MIYOO
 #include "../miyoo/estado.h"
+extern unsigned g_logica;
 void gx_estado(void) {  // la geometría; lo ya pintado y los hilos no hacen falta
 #define E(v) estado_apunta(&v, sizeof v)
     E(proj); E(pos); E(vec); E(tex); E(pila_proj); E(pila_pos); E(pila_vec); E(pila_tex);
@@ -1508,6 +1534,7 @@ void gx_estado(void) {  // la geometría; lo ya pintado y los hilos no hacen fal
     E(luz_dir); E(luz_col); E(brillo_tabla); E(vp_x1); E(vp_y1); E(vp_x2); E(vp_y2);
     E(swap_pendiente); E(swap_param); E(tira); E(ntira); E(nvert_prim); E(impar);
     E(fifo_cmds); E(fifo_ncmds); E(params); E(nparams); E(cmd_actual);
+    E(g_logica); E(cont_frames);
     E(puerto_params); E(puerto_n); E(puerto_cmd); E(pos_res); E(vec_res); E(caja_dentro);
 #undef E
 }
@@ -1538,6 +1565,13 @@ static int toca_saltar(int captura) {
     return van > 0;
 }
 #endif
+static void rellena(Trabajo *t, const uint8_t *io9) {
+    memcpy(t->io, io9, sizeof t->io);
+    t->wbuf = (swap_param >> 1) & 1;
+    t->vp_x1 = vp_x1; t->vp_y1 = vp_y1; t->vp_x2 = vp_x2; t->vp_y2 = vp_y2;
+    t->lst = lista;
+    t->pantalla = io9[0x305] >> 7;
+}
 void gx_vblank(const uint8_t *io9) {
     int captura = (io9[0x67] & 0x80) != 0;
     if (!captura) fijo = 0;
@@ -1560,17 +1594,34 @@ void gx_vblank(const uint8_t *io9) {
     uint64_t esp0 = GetTickCount64();
     DWORD r_libre = WaitForSingleObject(ev_libre, al_momento ? INFINITE : 0);
     g_espera3d_ms += (uint32_t)(GetTickCount64() - esp0);
+#ifdef MIYOO
+    if (r_libre != WAIT_OBJECT_0) {
+        pthread_mutex_lock(&m_pend);
+        if (pintando) {
+            int libre = hay_pendiente ? pendiente.lst : 3 - trabajo.lst - lista;  // la lista que no usa nadie
+            rellena(&pendiente, io9);
+            pendiente.doble = pendiente.vista = 0;
+            pendiente.interp = 1;
+            cont_saltadas += hay_pendiente;
+            hay_pendiente = 1;
+            lista = libre;
+            npolis[lista] = nvisibles[lista] = 0;
+            pthread_mutex_unlock(&m_pend);
+            return;
+        }
+        pthread_mutex_unlock(&m_pend);  // acaba de terminar
+        r_libre = WaitForSingleObject(ev_libre, INFINITE);
+    }
+    pintando = 1;
+#endif
     if (r_libre != WAIT_OBJECT_0) {
         // aún se está pintando la escena anterior: esta se salta y el juego no espera
         npolis[lista] = nvisibles[lista] = 0;
         cont_saltadas++;
         return;
     }
-    memcpy(trabajo.io, io9, sizeof trabajo.io);
-    trabajo.wbuf = (swap_param >> 1) & 1;
-    trabajo.vp_x1 = vp_x1; trabajo.vp_y1 = vp_y1; trabajo.vp_x2 = vp_x2; trabajo.vp_y2 = vp_y2;
-    trabajo.lst = lista;
-    lista ^= 1;            // la otra lista se empieza a llenar ya
+    rellena(&trabajo, io9);
+    lista = lista ? 0 : 1;  // otra lista se empieza a llenar ya (aquí no hay ninguna más en uso)
     npolis[lista] = nvisibles[lista] = 0;
     // Con la captura encendida (presentación) el juego alterna las pantallas cada fotograma (POWCNT1 bit 15). Si
     // alterna de verdad, cada vista se interpola con su escena anterior; con otros usos de la captura, sin intermedias

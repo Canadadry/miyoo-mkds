@@ -13,7 +13,6 @@
 #define N 120000
 static struct { uint32_t pc, lr, tid; } *m;
 static int n;
-extern char __executable_start[];
 static char ruta[200];
 static void al_tic(int s, siginfo_t *i, void *u) {
     (void)s; (void)i;
@@ -28,7 +27,7 @@ static void guarda(void) {
     FILE *f = fopen(ruta, "wb");
     if (!f) return;
     int k = n < N ? n : N;
-    uint32_t cab[2] = {(uint32_t)(uintptr_t)__executable_start, (uint32_t)k};
+    uint32_t cab[2] = {0, (uint32_t)k};  // -no-pie : les adresses sont celles des symboles
     fwrite(cab, 4, 2, f); fwrite(m, sizeof *m, (size_t)k, f); fclose(f);
 }
 static void *espera(void *p) {
