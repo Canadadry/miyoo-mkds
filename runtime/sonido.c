@@ -152,7 +152,15 @@ static int16_t muestra(int n, const uint8_t *io, double paso) {
     return s;
 }
 
+#ifdef MIYOO
+#include "../miyoo/estado.h"
+extern volatile int g_pausa;
+void sonido_estado(void) { estado_apunta(canal, sizeof canal); estado_apunta((void *)g_snd_gen, sizeof g_snd_gen); }
+#endif
 static void mezcla(int16_t *sal, int n_muestras) {
+#ifdef MIYOO
+    if (g_pausa) { memset(sal, 0, (size_t)n_muestras * 4); return; }
+#endif
     const uint8_t *io = ds_io7();
     uint16_t soundcnt = r16(io, 0x500);
     int maestro = soundcnt & 0x7F;

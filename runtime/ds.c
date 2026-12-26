@@ -74,8 +74,17 @@ static uint64_t ahora(void);
 static uint64_t m_irq_desde[2], m_lat[2], m_lat_max[2], m_lat_n[2], m_tarde[2], m_tarde_tot[2];  // retraso entre que salta una IRQ y se atiende
 static void irq(int id, uint32_t bits) {
     if (!(hw[id].if_ & hw[id].ie) && (bits & hw[id].ie) && !m_irq_desde[id]) m_irq_desde[id] = ahora();
+#ifdef MIYOO  // que se entregue en el próximo salto, no al acabar el turno: el juego la esperaba dando vueltas
+    // (solo el ARM9: un temporizador muy rápido del ARM7 lo dejaba atendiendo interrupciones sin parar)
+    if (!id && bits & ~hw[id].if_ & hw[id].ie & ~(1u << 21) && (hw[id].ime & 1)) cpu_de(id)->ciclos = 0;
+#endif
     hw[id].if_ |= bits;
 }
+#ifdef MIYOO  // vuelven a estar permitidas y había alguna pendiente
+void ds_abre_irq(Cpu *c) { if (!c->id && (hw[c->id].ime & 1) && (hw[c->id].ie & hw[c->id].if_)) c->ciclos = 0; }
+#else
+#define ds_abre_irq(c) ((void)0)
+#endif
 
 // MKDS_MIDE=1: cada segundo, cómo van los temporizadores y los turnos (para la música lenta)
 static int mide = -1;
@@ -117,6 +126,15 @@ static void dma_ejecuta(int id, int n) {
     int dctl = (cnt >> 21) & 3, sctl = (cnt >> 23) & 3;
     int32_t ds = dctl == 1 ? -ancho : dctl == 2 ? 0 : ancho;
     int32_t ss = sctl == 1 ? -ancho : sctl == 2 ? 0 : ancho;
+#ifdef MIYOO  // lista de órdenes 3D desde la RAM: de una vez
+    extern uint8_t g_main[0x400000];
+    extern void gx_lote(const uint32_t *p, uint32_t n);
+    if (!id && ancho == 4 && dctl == 2 && (dst & ~0x3Fu) == 0x04000400 && ss == 4 && !(src & 3) && (src >> 23) == 4 &&
+        (src & 0x3FFFFF) + num * 4 <= 0x400000 && (src + num * 4 <= g_dtcm_base || src >= g_dtcm_base + 0x4000)) {
+        gx_lote((const uint32_t *)(g_main + (src & 0x3FFFFF)), num);
+        src += num * 4;
+    } else
+#endif
     for (uint32_t i = 0; i < num; i++) {
         if (ancho == 4) bwr32(c, dst, brd32(c, src));
         else bwr16(c, dst, brd16(c, src));
@@ -151,12 +169,11 @@ static void dma_escrito(int id, int n) {
 extern volatile uint16_t g_guion_in, g_guion_xy;  // ventana.c
 
 static void guion(uint64_t frame) {
-    static const char *g;
-    static int mirado;
+    const char *g;
     static uint64_t suelta = 0;
     static int bit_suelta = -1, xy_suelta = -1, lapiz_suelta;
     static uint64_t ultimo;
-    if (!mirado) { g = getenv("MKDS_GUION"); mirado = 1; }
+    g = getenv("MKDS_GUION");  // (cada vez: el puntero no valdría tras cargar un estado)
     if (!g) return;
     if (suelta && frame >= suelta) {
         if (bit_suelta >= 0) g_guion_in |= (uint16_t)(1u << bit_suelta);
@@ -213,13 +230,19 @@ static void guion(uint64_t frame) {
 // ---- tiempo: VBlank, líneas y temporizadores ---------------------------------
 static void mic_actualiza(uint64_t t);
 
+#ifdef MIYOO
+static uint64_t t_escena, libre_ns;
+extern unsigned g_logica;
+static unsigned logica_antes;
+#endif
+static uint64_t fase;  // MIYOO: lo que se ha adelantado la VBlank (adelanta_vblank)
 static void actualiza(void) {
     uint64_t t = ahora();
-    uint64_t frame = t / CICLOS_FRAME;
+    uint64_t frame = (t + fase) / CICLOS_FRAME;
     mic_actualiza(t);
     extern void wifi_actualiza(uint64_t ms);
     wifi_actualiza((uint64_t)(t * 1000 / RELOJ));
-    int linea = (int)((t / CICLOS_LINEA) % LINEAS);
+    int linea = (int)(((t + fase) / CICLOS_LINEA) % LINEAS);
     if ((reg32(&hw[0], 0x04000600) >> 30) & 3) irq(0, 1u << 21);  // la FIFO 3D siempre está vacía
     for (int id = 0; id < 2; id++) {
         Hw *h = &hw[id];
@@ -246,6 +269,24 @@ static void actualiza(void) {
             if (h->tm[n].pend && !(h->if_ & (8u << n))) { irq(id, 8u << n); h->tm[n].pend--; }
         }
     }
+#ifdef MIYOO
+    // 3D en las dos pantallas: el juego cambia de pantalla en cada VBlank aunque su escena no esté lista. A una escena cada
+    // dos VBlank todas caían en la misma y la otra se quedaba congelada: el ARM9 no ve la VBlank hasta tener su escena.
+    // El ARM7 (sonido) sí. Ocho seguidas sin escena: ya no es la presentación (una carga).
+    extern int gx_en_captura(void), gx_swap_pendiente(void);
+    extern void gx_fin_captura(void);
+    static int retenidas;
+    if (frame != frame_visto && gx_en_captura() && !gx_swap_pendiente()) {
+        if (++retenidas < 8) {
+            frame_visto = frame;
+            if (hw[1].dispstat & 8) irq(1, 1);
+            dma_momento(1, 1);
+            return;
+        }
+        gx_fin_captura();
+    }
+    if (frame != frame_visto) retenidas = 0;
+#endif
     if (frame != frame_visto) {  // nueva VBlank: dibujar las pantallas
         frame_visto = frame;
         if (mide < 0) mide = getenv("MKDS_MIDE") ? 1 : 0;
@@ -281,12 +322,23 @@ static void actualiza(void) {
             m_hueco7 = m_hueco7_max = 0; m_turnos[0] = m_turnos[1] = 0;
         }
         static uint32_t arriba[256 * 192], abajo[256 * 192];
+#ifdef MIYOO
+        { extern int gx_swap_pendiente(void); if (gx_swap_pendiente()) t_escena = t; }
+#endif
         gx_vblank(hw[0].io);  // si el juego pidió SWAP_BUFFERS, se pinta su escena 3D
         {  // contador de FPS (pantalla y escenas 3D terminadas por el juego), cada segundo
             static uint64_t t_fps, frames_fps, escenas_antes;
             frames_fps++;
             if (t >= t_fps + (uint64_t)RELOJ) {
                 extern void ventana_titulo_fps(int fps, int fps3d);
+#ifdef MIYOO
+                if (getenv("MKDS_FPS_LOG")) fprintf(stderr, "[libre] %.0f %%, lógica %u\n", (double)libre_ns * 100.0 / (double)(t - t_fps + (uint64_t)RELOJ), g_logica - logica_antes);
+                logica_antes = g_logica;
+                libre_ns = 0;
+                static int apuntado;
+                if (!apuntado) { hilo_apunta(0); apuntado = 1; }
+                { extern void hilos_segundo(int); hilos_segundo((int)(gx_frames() - escenas_antes)); }
+#endif
                 ventana_titulo_fps((int)frames_fps, (int)(gx_frames() - escenas_antes));
                 extern void o8_ritmo(uint32_t fotogramas, uint32_t video_ms, uint32_t video_max_ms, uint64_t ms);
                 o8_ritmo((uint32_t)frames_fps, (uint32_t)(m_seg_video * 1000 / RELOJ), (uint32_t)(m_seg_video_max * 1000 / RELOJ), t * 1000 / RELOJ);
@@ -324,14 +376,34 @@ static void actualiza(void) {
         // captura de pantalla encendida se monta aquí mismo: el juego lee lo capturado en el fotograma siguiente.
         static int sincrono = -1;  // MKDS_VIDEO_SINCRONO=1: siempre aquí (como antes)
         if (sincrono < 0) sincrono = getenv("MKDS_VIDEO_SINCRONO") != NULL;
+        static uint64_t f_captura, f_escena;
+        (void)f_escena;
         if ((hw[0].io[0x67] & 0x80) || sincrono) {
+            f_captura = frame;
             video_espera_montaje();
             video_dibuja(hw[0].io, arriba, abajo);
             hw[0].io[0x67] &= 0x7F;  // la captura (DISPCAPCNT) dura un fotograma y se apaga sola
             extern int video_presentacion(uint32_t *arriba, uint32_t *abajo);
             if (!video_presentacion(arriba, abajo)) ventana_muestra(arriba, abajo);
         } else {
+#ifdef MIYOO
+            // Montar y enseñar una imagen cuesta casi un núcleo a 60/s: solo cuando hay una escena 3D nueva (o, sin 3D, 30/s).
+            // Entre dos capturas (3D en las dos pantallas) el motor A enseñaría la vista de la otra: se deja la imagen.
+            extern volatile int g_fotos_saltadas;
+            extern int gx_en_captura(void);
+            static uint64_t escena_vista, f_montaje;
+            uint64_t es = gx_frames(), hace = frame - f_montaje;
+            int toca = es != escena_vista ? hace >= 2 : hace >= (frame - f_escena < 30 ? 4 : 2);
+            if (es != escena_vista) f_escena = frame;
+            if (gx_en_captura() && frame - f_captura < 20) toca = 0;
+            if (toca) {
+                int antes = g_fotos_saltadas;
+                video_dibuja_aparte(hw[0].io);
+                if (g_fotos_saltadas == antes) { escena_vista = es; f_montaje = frame; }
+            }
+#else
             video_dibuja_aparte(hw[0].io);
+#endif
         }
         { uint64_t dv = ahora() - t_video; m_video += dv; if (dv > m_video_max) m_video_max = dv;
           m_seg_video += dv; if (dv > m_seg_video_max) m_seg_video_max = dv; }
@@ -360,9 +432,7 @@ static void actualiza(void) {
         extern void nombre_por_frame(void);
         nombre_por_frame();  // el nombre del launcher en la partida (main_mkds.c)
         ventana_mensajes();
-        static const char *captura;
-        static int mirado;
-        if (!mirado) { captura = getenv("MKDS_CAPTURA"); mirado = 1; }
+        const char *captura = getenv("MKDS_CAPTURA");
         static int cada = 0;  // MKDS_CAPTURA_CADA=n: cada n fotogramas (por defecto 60, una por segundo)
         if (!cada) cada = getenv("MKDS_CAPTURA_CADA") ? atoi(getenv("MKDS_CAPTURA_CADA")) : 60;
         static int desde = -1;  // MKDS_CAPTURA_DESDE=f: no guardar antes del fotograma f
@@ -480,6 +550,9 @@ void cpu_tick(Cpu *c) {
     static int turno = 0;  // MKDS_TURNO para probar; con 20000 el ARM7 esperaba hasta 7 ms con el sonido pendiente
     if (!turno) turno = getenv("MKDS_TURNO") ? atoi(getenv("MKDS_TURNO")) : TURNO;
     c->ciclos = turno;
+#ifdef MIYOO  // el ARM9 espera (bucle de 01FF921C) a que una interrupción ponga una variable a 0: mirar más a menudo y ceder
+    if (c->func == 0x01FF921Cu && !c->id) { c->ciclos = 200; sched_yield(); }
+#endif
     actualiza();
     if (irq_lista(c->id)) entrega(c, 0);
     if (otro_puede(c)) cambia(c);
@@ -521,6 +594,20 @@ void ds_cede(Cpu *c) {
     if (otro_puede(c)) cambia(c);
 }
 
+#ifdef MIYOO
+// El juego ha acabado su imagen y espera la VBlank. Si llega tarde (más de un fotograma desde la anterior), esperar a la
+// siguiente solo la retrasa más (de 35 ms a 50): se adelanta y sale ya. MKDS_SIN_ADELANTO=1 lo quita.
+static void adelanta_vblank(void) {
+    static int no = -1;
+    if (no < 0) no = getenv("MKDS_SIN_ADELANTO") != NULL;
+    extern int gx_swap_pendiente(void);
+    if (no || !gx_swap_pendiente()) return;
+    uint64_t t = ahora();
+    if (t - t_escena < (uint64_t)CICLOS_FRAME) return;
+    fase += (uint64_t)CICLOS_FRAME - (t + fase) % (uint64_t)CICLOS_FRAME;
+}
+#endif
+
 static void espera_evento(Cpu *c) {
     Hw *h = &hw[c->id];
     h->parado = 1;
@@ -528,8 +615,12 @@ static void espera_evento(Cpu *c) {
         actualiza();
         if (h->ie & h->if_) break;
         if (otro_puede(c)) { cambia(c); continue; }
+#ifdef MIYOO  // su núcleo va a 100 Hz: Sleep(1) duerme 10 ms y se perdían fotogramas enteros. Se cede el procesador
+        { uint64_t a = ahora(); adelanta_vblank(); sched_yield(); libre_ns += ahora() - a; }
+#else
         // los dos parados: dormir un poco (1 ms) hasta el siguiente evento
         Sleep(1);
+#endif
     }
     h->parado = 0;
 }
@@ -1130,7 +1221,7 @@ static int registro_comun(int id, uint32_t a, uint32_t *v) {
     uint64_t t;
     switch (a & ~3u) {
     case 0x04000004: {  // DISPSTAT + VCOUNT
-        t = ahora();
+        t = ahora() + fase;
         int linea = (int)((t / CICLOS_LINEA) % LINEAS);
         int objetivo = (h->dispstat >> 8) | ((h->dispstat & 0x80) << 1);
         uint32_t ds = (h->dispstat & 0xFFB8) | (linea >= 192 && linea < 262 ? 1 : 0) |
@@ -1188,8 +1279,8 @@ static int escribe_comun(int id, uint32_t a, uint32_t v, int bytes) {
     case 0x040001A8: case 0x040001AC:
         memcpy(tarjeta.cmd + (a - 0x040001A8), &v, bytes);
         return 1;
-    case 0x04000208: h->ime = w & 1; return 1;
-    case 0x04000210: h->ie = w; return 1;
+    case 0x04000208: h->ime = w & 1; ds_abre_irq(cpu_de(id)); return 1;
+    case 0x04000210: h->ie = w; ds_abre_irq(cpu_de(id)); return 1;
     case 0x04000214: h->if_ &= ~(v << desp); return 1;  // escribir 1 = ya atendida
     }
     return 0;
@@ -1249,6 +1340,9 @@ void io9_wr(uint32_t a, uint32_t v, int bytes) {
         return;
     }
     if (a >= 0x04000400 && a < 0x04000600) { cont_3d++; gx_escribe(a & ~3u, v); return; }  // motor 3D
+#ifdef MIYOO
+    if (a >= 0x04000600 && a < 0x04000604 && (reg32(h, 0x04000600) >> 30)) g_cpu9.ciclos = 0;  // IRQ de la FIFO: ya está vacía
+#endif
     if (a >= 0x04000600 && a < 0x04000700) return;
     if ((a >= 0x04000000 && a < 0x04000070) || (a >= 0x04001000 && a < 0x04001070) ||
         (a >= 0x04000240 && a < 0x04000250) || (a >= 0x040000B0 && a < 0x040000F0) ||
@@ -1341,6 +1435,36 @@ static void WINAPI fibra_arm7(void *p) {
     exit(1);
 }
 
+#ifdef MIYOO
+static void WINAPI fibra_arm9(void *p) {
+    uint32_t e = *(uint32_t *)p;
+    fprintf(stderr, "[ds] ARM9 arrancando en %08X\n", e);
+    dispatch(&g_cpu9, e);
+    fprintf(stderr, "[ds] el arranque del ARM9 ha vuelto (no debería)\n");
+    exit(1);
+}
+
+// Menú abierto: el tiempo de la DS no pasa
+static int64_t pausa_desde;
+volatile int g_pausa;  // sonido.c: silencio
+static int64_t reloj_ya(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
+void ds_pausa(int si) {
+    if (si) pausa_desde = reloj_ya();
+    else t0.QuadPart += reloj_ya() - pausa_desde;
+    g_pausa = si;
+}
+// Estados guardados (miyoo/estado_miyoo.c): lo de este proceso que no se cambia, y el reloj sigue donde estaba
+void ds_conserva(void *b, int pon) {
+    struct { const uint8_t *rom; size_t tam; } *k = b;
+    if (pon) { rom = k->rom; rom_tam = k->tam; } else { k->rom = rom; k->tam = rom_tam; }
+}
+void ds_tras_carga(void) {
+    int64_t t = reloj_ya();
+    t0.QuadPart += t - pausa_desde;
+    pausa_desde = t;
+}
+#endif
+
 void ds_arranca(uint32_t entrada9, uint32_t e7) {
     QueryPerformanceFrequency(&frec);
     QueryPerformanceCounter(&t0);
@@ -1356,6 +1480,15 @@ void ds_arranca(uint32_t entrada9, uint32_t e7) {
     g_cpu9.ctl = g_cpu7.ctl = 0x1F;
     g_cpu9.r[14] = g_cpu7.r[14] = 0xFFFFFFF0;
     g_cpu9.ciclos = g_cpu7.ciclos = TURNO;
+#ifdef MIYOO  // también el ARM9 en una fibra: su pila tiene que estar en una dirección fija (estados guardados)
+    static uint32_t entrada9_m;
+    entrada9_m = entrada9;
+    ConvertThreadToFiber(NULL);
+    hw[0].fibra = CreateFiberEx(64 * 1024, 32 * 1024 * 1024, 0, fibra_arm9, &entrada9_m);
+    hw[1].fibra = CreateFiberEx(64 * 1024, PILA_FIBRA, 0, fibra_arm7, NULL);
+    SwitchToFiber(hw[0].fibra);
+    exit(1);
+#endif
     hw[0].fibra = ConvertThreadToFiber(NULL);
     hw[1].fibra = CreateFiberEx(64 * 1024, PILA_FIBRA, 0, fibra_arm7, NULL);
     fprintf(stderr, "[ds] ARM9 arrancando en %08X\n", entrada9);

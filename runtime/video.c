@@ -26,6 +26,7 @@ static uint8_t *const *banco_act = banco;
 static const uint16_t *c3_act, *c3hd_act;
 static const uint8_t *a3_act, *a3hd_act;
 static uint8_t vramcnt[9];
+volatile uint32_t g_vram_gen = 1;  // cambia cuando puede haber cambiado una textura (raster_miyoo.h)
 
 // Páginas de 16 KB de cada zona
 static uint8_t *bg_a[32], *obj_a[16], *bg_b[8], *obj_b[8], *lcdc[41];
@@ -115,9 +116,20 @@ static void recalcula(void) {
     memcpy(g_tex, n.g_tex, sizeof g_tex); memcpy(g_texpal, n.g_texpal, sizeof g_texpal);
 }
 
+#ifdef MIYOO
+#include "../miyoo/estado.h"
+void video_estado(void) {
+#define E(v) estado_apunta(v, sizeof v)
+    E(g_paleta); E(g_oam); E(bA); E(bB); E(bC); E(bD); E(bE); E(bF); E(bG); E(bH); E(bI); E(vramcnt);
+#undef E
+}
+void video_tras_carga(void) { recalcula(); g_vram_gen++; }
+#endif
+
 void video_vramcnt(int b, uint8_t v) {
     if (b < 0 || b > 8 || vramcnt[b] == v) return;
     vramcnt[b] = v;
+    g_vram_gen++;
     recalcula();
 }
 
@@ -541,6 +553,10 @@ static void dibuja_linea(const Motor *m, int y, uint32_t *out) {
     }
 }
 
+#ifdef MIYOO
+#include "../miyoo/lineas_miyoo.h"
+#endif
+
 // Captura de pantalla (DISPCAPCNT): copia una línea de la imagen del motor A, del 3D solo o de la VRAM
 // (o una mezcla) a un banco A-D. El juego la usa para tener 3D en las dos pantallas (presentación del
 // circuito, ceremonia): pinta una pantalla cada fotograma y la otra muestra la copia del anterior.
@@ -565,6 +581,13 @@ static void captura_linea(const uint8_t *io9, uint32_t cap, int y) {
     if (evb > 16) evb = 16;
     const uint16_t *c3 = gx_color() + y * 256;
     const uint8_t *a3 = gx_alfa() + y * 256;
+#ifdef MIYOO
+    if (fuente == 0 && !solo3d) {  // lo normal: la línea tal cual
+        uint16_t *d = (uint16_t *)(dst + ((woff + (uint32_t)(y * w) * 2) & 0x1FFFF));
+        for (int x = 0; x < w; x++) d[x] = lin_a15[x] | 0x8000;
+        return;
+    }
+#endif
     for (int x = 0; x < w; x++) {
         uint16_t ca = solo3d ? (uint16_t)(c3[x] & 0x7FFF) : lin_a15[x];
         int aa = solo3d ? a3[x] != 0 : 1;
@@ -816,6 +839,11 @@ static uint8_t *a_foto(uint8_t *p) {  // un puntero a la VRAM de verdad -> el mi
 // fotograma siguiente); estas imágenes, en el hilo de montaje, para no quitarle tiempo al juego ni a la música.
 static uint32_t *doble_arriba, *doble_abajo;
 static volatile int doble_pendiente;
+#ifdef MIYOO
+#define MAX_FUERA 90  // en una máquina lenta casi todo llega tarde: mejor la imagen anterior que las pantallas cambiadas
+#else
+#define MAX_FUERA 6
+#endif
 static int presentacion_fuera;  // fotogramas seguidos sin enseñar (video_presentacion)
 static int doble_P;  // el juego de salidas de este trabajo (en la siguiente VBlank gx_indice() ya es otro)
 
@@ -849,6 +877,7 @@ static void monta_presentacion(uint32_t *arriba, uint32_t *abajo) {
 static DWORD WINAPI hilo_monta(LPVOID arg) {
     (void)arg;
     static uint32_t arriba[256 * 192], abajo[256 * 192];
+    hilo_apunta(1);
     for (;;) {
         WaitForSingleObject(ev_foto, INFINITE);
         if (doble_pendiente) {
@@ -915,11 +944,35 @@ static void arranca_montaje(void) {
 // hasta video_espera_montaje.
 int video_presentacion(uint32_t *arriba, uint32_t *abajo) {
     int P = gx_indice(), Q = gx_anterior(P);
+#ifdef MIYOO
+    // 3D en las dos pantallas: cada una se queda con la última vista que el motor A pintó para ella. La copia que enseña
+    // la otra no se usa: cuando el juego llega tarde puede ser la vista equivocada (el parpadeo antes de la carrera).
+    static uint32_t vista[2][256 * 192];  // 0 abajo, 1 arriba
+    static int antes = -1, alternas;
+    static uint64_t t_antes;
+    uint64_t ahora_ms = GetTickCount64();
+    if (ahora_ms - t_antes > 500) { antes = -1; alternas = 0; }
+    t_antes = ahora_ms;
+    if (antes >= 0) alternas = a_arriba != antes ? alternas + 1 : 0;
+    antes = a_arriba;
+    static int traza = -1;
+    if (traza < 0) traza = getenv("MKDS_TRAZA_CAP") != NULL;
+    if (traza) fprintf(stderr, "[cap] A %s, escena %d pedida con %s, alternas %d\n", a_arriba ? "arriba" : "abajo", P,
+                       gx_pantalla(P) ? "arriba" : "abajo", alternas);
+    if (alternas < 2) {
+        memcpy(vista[1], arriba, sizeof vista[1]); memcpy(vista[0], abajo, sizeof vista[0]);
+        return 0;
+    }
+    if (gx_pantalla(P) == a_arriba) return 1;  // la escena era para la otra pantalla
+    memcpy(vista[a_arriba], a_arriba ? arriba : abajo, sizeof vista[0]);
+    ventana_muestra(vista[1], vista[0]);
+    return 1;
+#endif
     // Si el juego llega tarde a un fotograma repite la escena, pero las pantallas se alternan igual: esa vista caería en
     // la pantalla de la otra y se verían cambiadas un instante (el parpadeo, sobre todo a muchos FPS). Se queda la
     // imagen anterior. En un fotograma normal el motor A acaba de pasar a la otra pantalla que la de su escena. Los dos
     // fotogramas siguientes tampoco valen: la vista alternada se ha perdido y las dos pantallas enseñarían la misma.
-    if (((gx_doble(P) && gx_pantalla(P) == a_arriba) || gx_doble(P) != gx_doble(Q)) && presentacion_fuera < 6) {
+    if (((gx_doble(P) && gx_pantalla(P) == a_arriba) || gx_doble(P) != gx_doble(Q)) && presentacion_fuera < MAX_FUERA) {
         presentacion_fuera++;
         return 1;
     }
@@ -964,7 +1017,7 @@ void video_vuelca(const uint8_t *io9) {
 
 void video_dibuja_aparte(const uint8_t *io9) {
     // lo mismo: sin captura en medio de una presentación, las dos pantallas no cuadran hasta el siguiente fotograma
-    if (gx_doble(gx_indice()) && presentacion_fuera < 6) {
+    if (gx_doble(gx_indice()) && presentacion_fuera < MAX_FUERA) {
         presentacion_fuera++;
         return;
     }
@@ -974,13 +1027,23 @@ void video_dibuja_aparte(const uint8_t *io9) {
     memcpy(foto.io, io9, sizeof foto.io);
     memcpy(foto.pal, g_paleta, sizeof foto.pal);
     memcpy(foto.oam, g_oam, sizeof foto.oam);
+#ifndef MIYOO
     for (int b = 0; b < 9; b++) memcpy(banco_foto[b], banco[b], tam_banco[b]);
+#endif
     for (int i = 0; i < 32; i++) foto.t.bg_a[i] = a_foto(bg_a[i]);
     for (int i = 0; i < 16; i++) foto.t.obj_a[i] = a_foto(obj_a[i]);
     for (int i = 0; i < 8; i++) { foto.t.bg_b[i] = a_foto(bg_b[i]); foto.t.obj_b[i] = a_foto(obj_b[i]); }
     for (int i = 0; i < 4; i++) { foto.t.ext_bg_a[i] = a_foto(ext_bg_a[i]); foto.t.ext_bg_b[i] = a_foto(ext_bg_b[i]); }
     foto.t.ext_obj_a = a_foto(ext_obj_a);
     foto.t.ext_obj_b = a_foto(ext_obj_b);
+#ifdef MIYOO  // solo los bancos que ven los motores 2D: las texturas (la mayor parte) no hacen falta
+    for (int b = 0; b < 9; b++) {
+        uint8_t *const *pt = (uint8_t *const *)&foto.t;
+        int usa = b < 4 && ((io9[2] & 3) == 2) && ((io9[2] >> 2) & 3) == b;
+        for (size_t i = 0; !usa && i < sizeof foto.t / sizeof *pt; i++) usa = pt[i] && pt[i] >= banco_foto[b] && pt[i] < banco_foto[b] + tam_banco[b];
+        if (usa) memcpy(banco_foto[b], banco[b], tam_banco[b]);
+    }
+#endif
     foto.ind = gx_indice();
     foto.ts = ventana_reloj();
     memcpy(foto.c3, gx_color(), sizeof foto.c3);
@@ -1033,6 +1096,24 @@ static void monta(const uint8_t *io9, const uint8_t *pal, const uint8_t *oam, Ta
     reinicia_afines(&b);
     uint32_t cap = (uint32_t)(io9[0x64] | io9[0x65] << 8 | io9[0x66] << 16 | io9[0x67] << 24);
     a_arriba = sal_a == arriba;
+    if (cap >> 31) g_vram_gen++;  // la captura escribe en la VRAM
+#ifdef MIYOO  // escala 1 y sin imágenes intermedias: basta con las líneas y la captura
+    // Con 3D en el motor A, el B (el mapa de abajo) se monta una imagen sí y otra no; siempre si cambia de brillo o de sitio
+    static uint32_t *b_en; static uint32_t b_brillo; static int b_pasa;
+    uint32_t bb = r16(&b, 0x6C);
+    int salta_b = !(cap >> 31) && (r32(&a, 0) & 0x108) == 0x108 && b_en == sal_b && b_brillo == bb && !b_pasa;
+    b_pasa = salta_b; b_en = sal_b; b_brillo = bb;
+    for (int y = 0; y < 192; y++) {
+        memset(lin_a15, 0, sizeof lin_a15);
+        if (powcnt & 2) linea_miyoo(&a, y, sal_a + y * 256);
+        else memset(sal_a + y * 256, 0, 256 * 4);
+        if (cap >> 31) captura_linea(io9, cap, y);
+        if (salta_b) continue;
+        if (powcnt & 0x200) linea_miyoo(&b, y, sal_b + y * 256);
+        else memset(sal_b + y * 256, 0, 256 * 4);
+    }
+    return;
+#endif
     for (int y = 0; y < 192; y++) {
         memset(lin_a15, 0, sizeof lin_a15);
         if (powcnt & 2) dibuja_linea(&a, y, sal_a + y * 256);

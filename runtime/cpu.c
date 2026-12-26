@@ -149,6 +149,10 @@ static void pon_cpsr(Cpu *c, uint32_t v) {
     c->n = v >> 31; c->z = (v >> 30) & 1; c->c = (v >> 29) & 1; c->v = (v >> 28) & 1;
     c->q = (v >> 27) & 1;
     cambia_modo(c, v & 0x1F);
+#ifdef MIYOO
+    extern void ds_abre_irq(Cpu *c);
+    if (c->ctl & ~v & 0x80) { c->ctl = v & 0xFF; ds_abre_irq(c); }
+#endif
     c->ctl = v & 0xFF;
 }
 

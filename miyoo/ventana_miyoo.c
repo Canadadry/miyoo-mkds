@@ -4,7 +4,7 @@
 //
 // Boutons :  croix, A, B, X, Y, Start, Select = ceux de la DS     L1 / R1 = L / R
 //            R2 = échanger les écrans       L2 = mode stylet (croix = déplacer, A = toucher)
-//            MENU = disposition suivante    MENU + START = quitter
+//            MENU = menu, jeu en pause (reprendre, états, disposition, écrans, stylet, quitter)   MENU + START = quitter
 // Dispositions (MKDS_DISPOSICION=0..3) : 0 un écran + l'autre en médaillon, 1 un seul écran,
 //            2 grand + petit côte à côte, 3 les deux empilés
 #include "../runtime/compat.h"
@@ -20,6 +20,9 @@
 #include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include "fuente.h"
+#include "estado.h"
 
 #define DW 256
 #define DH 192
@@ -31,7 +34,7 @@ volatile uint16_t g_guion_in = 0x3FF, g_guion_xy = 3;  // script de test (MKDS_G
 // ---- images : trois tampons ; le jeu écrit, le fil d'affichage prend toujours la plus récente ----
 typedef struct { uint32_t px[DW * DH * 2]; } Marco;
 static Marco marcos[3];
-static int i_escribe = 0, i_listo = 1, i_viendo = 2, nuevo;
+static int i_escribe = 0, i_listo = 1, i_viendo = 2, nuevo, repinta;  // repinta : la même image, le menu a changé
 static pthread_mutex_t m_marcos = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t c_marcos = PTHREAD_COND_INITIALIZER;
 static uint32_t ultimo[DW * DH * 2];  // pour les captures (tests seulement)
@@ -70,6 +73,13 @@ static void pinta(const uint32_t *src, Rect r) {
     }
 }
 
+#include "gfx_miyoo.h"
+
+static void pinta_pantalla(const uint32_t *px, int cual, Rect r) {
+    if (gfx.vale && gfx_pinta(cual, r)) return;
+    pinta(px + cual * DW * DH, r);
+}
+
 static Rect encaja(int x, int y, int w, int h) {  // le plus grand 4:3 centré
     Rect r = {x, y, w, h};
     if (w * 3 > h * 4) r.w = h * 4 / 3; else r.h = w * 3 / 4;
@@ -92,34 +102,90 @@ static void cruz(Rect r) {  // le curseur du stylet
         }
 }
 
+// ---- menu -------------------------------------------------------------------
+// Le jeu est figé tant qu'il est ouvert (pausa, plus bas).
+enum { M_REPRENDRE, M_SAUVER, M_CHARGER, M_DISPOSITION, M_INVERSER, M_STYLET, M_QUITTER, M_N };
+static volatile int menu_abierto, menu_sel;
+#define N_ETATS 9
+static volatile int etat_n = 1, pedido;  // pedido : 1 sauver, 2 charger
+static char etat_nom[24], aviso[40];     // ce qu'il y a dans l'emplacement ; résultat de la dernière opération
+
+static void etat_ruta(char *r, size_t n) { snprintf(r, n, "etats/etat_%d.bin", etat_n); }
+static void etat_mira(void) {
+    char r[64]; struct stat s; etat_ruta(r, sizeof r);
+    char t[24] = "VIDE";
+    if (!stat(r, &s)) { struct tm m; time_t h = s.st_mtime; localtime_r(&h, &m); strftime(t, sizeof t, "%d/%m %H:%M", &m); }
+    memcpy(etat_nom, t, sizeof etat_nom);
+}
+
+static void punto(int x, int y, uint32_t c) {
+    if (x < 0 || y < 0 || x >= pantalla->w || y >= pantalla->h) return;
+    if (gira) { x = pantalla->w - 1 - x; y = pantalla->h - 1 - y; }
+    ((uint32_t *)((uint8_t *)pantalla->pixels + y * pantalla->pitch))[x] = c;
+}
+static void caja(int x, int y, int w, int h, uint32_t c) {
+    for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) punto(x + i, y + j, c);
+}
+static void texto(int x, int y, const char *t, uint32_t c) {  // police 8x8 doublée
+    for (; *t; t++, x += 16) {
+        if (*t < 32 || *t > 126) continue;
+        for (int j = 0; j < 16; j++)
+            for (int i = 0; i < 16; i++) if (kMiyooFont[*t - 32][j / 2] >> (i / 2) & 1) punto(x + i, y + j, c);
+    }
+}
+static void pinta_menu(void) {
+    static const char *const disp[4] = {"CARTE INCRUSTEE", "UN SEUL ECRAN", "COTE A COTE", "EMPILES"};
+    int w = 560, h = 40 + M_N * 36 + 28, x = (pantalla->w - w) / 2, y = (pantalla->h - h) / 2, sel = menu_sel;
+    caja(x, y, w, h, 0x101830);
+    for (int k = 0; k < M_N; k++) {
+        char l[64];
+        switch (k) {
+        case M_REPRENDRE: strcpy(l, "REPRENDRE"); break;
+        case M_SAUVER: snprintf(l, sizeof l, "SAUVER ETAT  < %d > %s", etat_n, etat_nom); break;
+        case M_CHARGER: snprintf(l, sizeof l, "CHARGER ETAT < %d > %s", etat_n, etat_nom); break;
+        case M_DISPOSITION: snprintf(l, sizeof l, "ECRANS: < %s >", disp[disposicion]); break;
+        case M_INVERSER: strcpy(l, "INVERSER HAUT / BAS (R2)"); break;
+        case M_STYLET: snprintf(l, sizeof l, "STYLET (L2): %s", modo_lapiz ? "OUI" : "NON"); break;
+        default: strcpy(l, "QUITTER LE JEU");
+        }
+        if (k == sel) caja(x + 10, y + 20 + k * 36, w - 20, 32, 0xC02020);
+        texto(x + 26, y + 28 + k * 36, l, k == sel ? 0xFFFFFF : 0xB0B8D0);
+    }
+    texto(x + 26, y + 24 + M_N * 36, aviso, 0xFFE060);
+}
+
 static void presenta(const uint32_t *px) {
     int W = pantalla->w, H = pantalla->h;
     int pr = modo_lapiz ? 1 : principal;  // on ne touche que l'écran du bas : il passe devant
-    const uint32_t *a = px + pr * DW * DH, *b = px + !pr * DW * DH;
+    int a = pr, b = !pr;
     Rect ra, rb = {0, 0, 0, 0};
     switch (disposicion) {
     case 2: rb = (Rect){W - DW, H - DH, DW, DH}; ra = encaja(0, 0, W - DW, H); break;
     case 3: ra = encaja(0, 0, W, H / 2); rb = encaja(0, H / 2, W, H / 2);
-            a = px; b = px + DW * DH; pr = 0; break;
+            a = 0; b = 1; break;
     default: ra = encaja(0, 0, W, H);
     }
     if (SDL_MUSTLOCK(pantalla)) SDL_LockSurface(pantalla);
     if (cambio) { memset(pantalla->pixels, 0, (size_t)pantalla->pitch * H); cambio--; }
-    pinta(a, ra);
+    if (gfx.vale) memcpy(gfx.src, px, DW * DH * 2 * 4);
+    pinta_pantalla(px, a, ra);
     if (disposicion == 0 && !modo_lapiz) rb = (Rect){ra.x + ra.w - DW * 3 / 4 - 8, ra.y + ra.h - DH * 3 / 4 - 8, DW * 3 / 4, DH * 3 / 4};
-    if (rb.w) pinta(b, rb);
+    if (rb.w) pinta_pantalla(px, b, rb);
     if (modo_lapiz) cruz(disposicion == 3 ? rb : ra);
+    if (menu_abierto) pinta_menu();
     if (SDL_MUSTLOCK(pantalla)) SDL_UnlockSurface(pantalla);
     SDL_Flip(pantalla);
 }
 
 static void *hilo_pinta(void *p) {
     (void)p;
+    hilo_apunta(2);
+    gfx_inicia();
     for (;;) {
         pthread_mutex_lock(&m_marcos);
-        while (!nuevo) pthread_cond_wait(&c_marcos, &m_marcos);
-        int t = i_viendo; i_viendo = i_listo; i_listo = t;
-        nuevo = 0;
+        while (!nuevo && !repinta) pthread_cond_wait(&c_marcos, &m_marcos);
+        if (nuevo) { int t = i_viendo; i_viendo = i_listo; i_listo = t; }
+        nuevo = repinta = 0;
         pthread_mutex_unlock(&m_marcos);
         int64_t t0 = ventana_reloj();
         presenta(marcos[i_viendo].px);
@@ -128,7 +194,7 @@ static void *hilo_pinta(void *p) {
         presentadas++;
         static const char *foto; static int mirado;  // tests : MKDS_PANTALLA="x%05d.bmp", l'écran agrandi
         if (!mirado) { foto = getenv("MKDS_PANTALLA"); mirado = 1; }
-        if (foto && presentadas % 300 == 0) {
+        if (foto && (presentadas % 300 == 0 || menu_abierto)) {
             char n[256]; snprintf(n, sizeof n, foto, (int)presentadas);
             SDL_SaveBMP(pantalla, n);
         }
@@ -148,6 +214,8 @@ static void restaura_fb(void) {
 static void al_terminar(int s) { (void)s; restaura_fb(); _exit(0); }
 
 void ventana_inicia(void) {
+    extern void perfil_inicia(void);
+    perfil_inicia();
     oculto = getenv("MKDS_OCULTO") != NULL;
     con_capturas = getenv("MKDS_CAPTURA") != NULL;
     const char *d = getenv("MKDS_DISPOSICION");
@@ -197,7 +265,34 @@ void ventana_publica_intermedia(int64_t ts) { (void)ts; }
 static uint16_t tec_in = 0x3FF, tec_xy = 3;
 static int menu_pulsado, menu_usado;
 
+// une touche quand le menu est ouvert ; 1 : elle est pour le menu
+static int tecla_menu(int k) {
+    int d = 0;
+    switch (k) {
+    case SDLK_UP: menu_sel = (menu_sel + M_N - 1) % M_N; return 1;
+    case SDLK_DOWN: menu_sel = (menu_sel + 1) % M_N; return 1;
+    case SDLK_LEFT: d = 3; break;
+    case SDLK_RIGHT: d = 1; break;
+    case SDLK_LCTRL: menu_abierto = 0; cambio = 3; return 1;  // B
+    case SDLK_SPACE: case SDLK_RETURN: break;                 // A, Start
+    default: return 0;
+    }
+    if (menu_sel == M_SAUVER || menu_sel == M_CHARGER) {
+        if (d) { etat_n = (etat_n - 1 + (d == 1 ? 1 : N_ETATS - 1)) % N_ETATS + 1; aviso[0] = 0; etat_mira(); }
+        else pedido = menu_sel == M_SAUVER ? 1 : 2;
+        return 1;
+    }
+    if (menu_sel == M_DISPOSITION) { disposicion = (disposicion + (d ? d : 1)) & 3; cambio = 3; return 1; }
+    if (d) return 1;
+    if (menu_sel == M_QUITTER) { fprintf(stderr, "[ventana] menu : quitter\n"); exit(0); }
+    if (menu_sel == M_INVERSER) principal = !principal;
+    if (menu_sel == M_STYLET) modo_lapiz = !modo_lapiz;
+    menu_abierto = 0; cambio = 3;
+    return 1;
+}
+
 static void tecla(int k, int pulsada) {
+    if (menu_abierto && !menu_pulsado && pulsada && tecla_menu(k)) return;
     int bit = -1, xy = -1;
     switch (k) {
     case SDLK_SPACE: bit = 0; break;      // A
@@ -216,7 +311,7 @@ static void tecla(int k, int pulsada) {
     case SDLK_TAB: if (pulsada) { modo_lapiz = !modo_lapiz; cambio = 3; } return;         // L2
     case SDLK_ESCAPE:                                                                      // MENU
         if (pulsada) menu_usado = 0;
-        else if (menu_pulsado && !menu_usado) { disposicion = (disposicion + 1) & 3; cambio = 3; }
+        else if (menu_pulsado && !menu_usado) { menu_abierto = !menu_abierto; menu_sel = 0; cambio = 3; aviso[0] = 0; etat_mira(); }
         menu_pulsado = pulsada;
         return;
     }
@@ -228,14 +323,108 @@ static void tecla(int k, int pulsada) {
     if (xy >= 0) tec_xy = (uint16_t)(pulsada ? tec_xy & ~(1u << xy) : tec_xy | 1u << xy);
 }
 
+static void repinta_ya(void) {
+    pthread_mutex_lock(&m_marcos);
+    repinta = 1;
+    pthread_cond_signal(&c_marcos);
+    pthread_mutex_unlock(&m_marcos);
+}
+
+// Sauver ou charger. Après une lecture, on revient ici depuis la sauvegarde qui a fait l'état : rien des variables
+// locales d'avant l'appel ne compte ensuite.
+static void opera_etat(int que) {
+    char r[64];
+    mkdir("etats", 0755);
+    etat_ruta(r, sizeof r);
+    int q = que == 1 ? estado_guarda(r) : estado_carga(r);
+    static const char *const t[] = {[ESTADO_ERROR] = "ECHEC (CARTE PLEINE OU FICHIER ABIME)", [ESTADO_GUARDADO] = "ETAT SAUVE",
+                                    [ESTADO_CARGADO] = "", [ESTADO_VACIO] = "EMPLACEMENT VIDE",
+                                    [ESTADO_OTRA_VERSION] = "ETAT D'UNE AUTRE VERSION DU JEU"};
+    snprintf(aviso, sizeof aviso, "%s", t[q]);
+    etat_mira();
+    if (q == ESTADO_CARGADO) {
+        menu_abierto = 0; cambio = 3;
+        tec_in = 0x3FF; tec_xy = 3;
+    }
+}
+
+// Menu ouvert : le fil du jeu reste ici, le temps de la DS et le son sont arrêtés.
+static void pausa(void) {
+    extern void ds_pausa(int);
+    extern volatile uint32_t g_actividad;
+    ds_pausa(1);
+    while (menu_abierto) {
+        SDL_Event e;
+        int algo = 0;
+        while (menu_abierto && !pedido && SDL_PollEvent(&e)) {
+            if (e.type == SDL_QUIT) exit(0);
+            if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) { tecla(e.key.keysym.sym, e.type == SDL_KEYDOWN); algo = 1; }
+        }
+        if (pedido) {
+            int q = pedido;
+            pedido = 0;
+            strcpy(aviso, q == 1 ? "SAUVEGARDE..." : "CHARGEMENT...");
+            repinta_ya();
+            Sleep(120);  // que le message ait le temps de s'afficher
+            opera_etat(q);
+            algo = 1;
+        }
+        if (algo || cambio) repinta_ya();
+        g_actividad++;  // pour le chien de garde
+        Sleep(20);
+    }
+    ds_pausa(0);
+}
+
+// Tests sans écran : MKDS_PRUEBA_ETAT="s600 p700 c900" : à la VBlank 600 sauver, à la 700 une pause de 4 s, à la 900 charger
+static void prueba_etat(void) {
+    static uint32_t van;  // hors de l'état : une lecture ne le recule pas
+    static const char *g; static int mirado;
+    if (!mirado) { g = getenv("MKDS_PRUEBA_ETAT"); mirado = 1; }
+    if (!g) return;
+    van++;
+    for (const char *p = g; *p; p++) {
+        if (*p == ' ') continue;
+        char que = *p++;
+        uint32_t f = (uint32_t)strtoul(p, (char **)&p, 10);
+        if (f == van) {
+            extern void ds_pausa(int);
+            extern volatile uint32_t g_actividad;
+            fprintf(stderr, "[prueba] %c en %u\n", que, van);
+            if (que == 'k') {  // el menú de verdad, con teclas: sauver, emplacement 2, y encore 1, charger
+                static const int t[] = {SDLK_ESCAPE, SDLK_DOWN, SDLK_SPACE, SDLK_RIGHT, SDLK_LEFT, SDLK_DOWN, SDLK_SPACE};
+                for (unsigned i = 0; i < sizeof t / sizeof *t; i++)
+                    for (int b = 1; b >= 0; b--) {
+                        SDL_Event e; memset(&e, 0, sizeof e);
+                        e.type = b ? SDL_KEYDOWN : SDL_KEYUP; e.key.keysym.sym = t[i];
+                        SDL_PushEvent(&e);
+                    }
+                return;
+            }
+            ds_pausa(1);
+            if (que == 'p') for (int i = 0; i < 40; i++) { Sleep(100); g_actividad++; }
+            else {
+                int64_t t = ventana_reloj();
+                opera_etat(que == 's' ? 1 : 2);
+                if (que == 's') fprintf(stderr, "[prueba] %d ms\n", (int)((ventana_reloj() - t) / 1000000));
+            }
+            ds_pausa(0);
+            return;
+        }
+        if (!*p) break;
+    }
+}
+
 void ventana_mensajes(void) {  // une fois par image du jeu
     if (!oculto) {
         SDL_Event e;
-        while (SDL_PollEvent(&e)) {
+        while (!menu_abierto && SDL_PollEvent(&e)) {  // con el menú abierto las lee pausa()
             if (e.type == SDL_QUIT) exit(0);
             if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) tecla(e.key.keysym.sym, e.type == SDL_KEYDOWN);
         }
     }
+    prueba_etat();
+    if (menu_abierto) pausa();
     uint16_t in = tec_in;
     static int tocaba;
     if (modo_lapiz) {

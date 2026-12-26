@@ -536,7 +536,10 @@ static int arranca(void) {
 #ifdef _WIN32
 int main(void) { return arranca(); }  // la pila de 256 MB la pone el enlazador (/STACK)
 #else
-__thread CompatFibra *compat_fibra_actual;  // la fibra en la que se está (compat.h)
+#ifndef MIYOO
+__thread
+#endif
+CompatFibra *compat_fibra_actual;  // la fibra en la que se está (compat.h)
 // En Linux la pila del hilo principal es de 8 MB: el juego va en un hilo con 256 MB, como en Windows
 #ifdef MIYOO
 #define PILA_JUEGO (32u << 20)

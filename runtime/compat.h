@@ -108,6 +108,11 @@ static inline HANDLE CreateThread(void *seg, size_t pila, LPTHREAD_START_ROUTINE
 }
 static inline BOOL SwitchToThread(void) { return sched_yield() == 0; }
 static inline BOOL SetThreadPriority(HANDLE h, int p) { (void)h; (void)p; return 1; }
+#ifdef MIYOO
+void hilo_apunta(int papel);  // miyoo/hilos_miyoo.c: qué hace este hilo, para repartirlos
+#else
+#define hilo_apunta(p) ((void)0)
+#endif
 static inline BOOL CloseHandle(HANDLE h) { (void)h; return 1; }
 
 // ---- eventos (siempre de reinicio automático) ----
@@ -167,13 +172,37 @@ static inline void LeaveCriticalSection(CRITICAL_SECTION *c) { pthread_mutex_unl
 
 // ---- fibras (ucontext) ----
 typedef void (*LPFIBER_START_ROUTINE)(void *);
+#ifdef MIYOO  // miyoo/fibra.c
+void fibra_cambia(void **sp_antes, void *sp_despues);
+void *fibra_prepara(void *pila, uint32_t bytes, void (*f)(void));
+typedef struct { void *sp; LPFIBER_START_ROUTINE f; void *arg; } CompatFibra;
+#define MAX_ZONAS 48
+typedef struct { uint32_t dir, tam; } Zona;  // pilas en direcciones fijas (estados guardados)
+extern Zona g_zonas[MAX_ZONAS];
+extern int g_nzonas, g_zonas_mal;
+void *fibra_zona(uint32_t tam);
+CompatFibra *fibra_de_zona(int i);
+#else
 typedef struct { ucontext_t ctx; LPFIBER_START_ROUTINE f; void *arg; } CompatFibra;
+#endif
+#ifdef MIYOO
+extern CompatFibra *compat_fibra_actual;  // solo el hilo del juego tiene fibras
+#else
 extern __thread CompatFibra *compat_fibra_actual;  // una sola para todo el programa (está en main_mkds.c)
+#endif
+#ifdef MIYOO
+static void compat_fibra_entra_m(void) {
+    CompatFibra *fb = compat_fibra_actual;
+    fb->f(fb->arg);
+    exit(8);
+}
+#else
 static void compat_fibra_entra(unsigned hi, unsigned lo) {
     CompatFibra *fb = (CompatFibra *)(((uintptr_t)hi << 16 << 16) | (uintptr_t)lo);
     fb->f(fb->arg);
     exit(8);  // una fibra no debería terminar (hilos.c sale antes)
 }
+#endif
 static inline void *ConvertThreadToFiber(void *p) {
     (void)p;
     CompatFibra *fb = calloc(1, sizeof *fb);
@@ -184,9 +213,19 @@ static inline void *GetCurrentFiber(void) { return compat_fibra_actual; }
 // pila de 'reserva' bytes; la memoria solo se gasta según se usa (MAP_NORESERVE)
 static inline void *CreateFiberEx(size_t comprometida, size_t reserva, DWORD flags, LPFIBER_START_ROUTINE f, void *arg) {
     (void)comprometida; (void)flags;
+#ifdef MIYOO  // la fibra va en lo alto de su pila: se guarda con ella
+    uint8_t *z = fibra_zona((uint32_t)reserva);
+    if (!z) return NULL;
+    CompatFibra *fm = (CompatFibra *)(z + reserva - 64);
+    fm->f = f;
+    fm->arg = arg;
+    fm->sp = fibra_prepara(z, (uint32_t)reserva - 64, compat_fibra_entra_m);
+    return fm;
+#endif
     CompatFibra *fb = calloc(1, sizeof *fb);
     void *pila = mmap(NULL, reserva, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (pila == MAP_FAILED) { free(fb); return NULL; }
+#ifndef MIYOO
     getcontext(&fb->ctx);
     fb->ctx.uc_stack.ss_sp = pila;
     fb->ctx.uc_stack.ss_size = reserva;
@@ -195,13 +234,18 @@ static inline void *CreateFiberEx(size_t comprometida, size_t reserva, DWORD fla
     fb->arg = arg;
     uintptr_t d = (uintptr_t)fb;
     makecontext(&fb->ctx, (void (*)(void))compat_fibra_entra, 2, (unsigned)(d >> 16 >> 16), (unsigned)(d & 0xFFFFFFFFu));
+#endif
     return fb;
 }
 static inline void SwitchToFiber(void *f) {
     CompatFibra *antes = compat_fibra_actual, *despues = f;
     if (antes == despues) return;
     compat_fibra_actual = despues;
+#ifdef MIYOO
+    fibra_cambia(&antes->sp, despues->sp);
+#else
     swapcontext(&antes->ctx, &despues->ctx);
+#endif
 }
 
 // ---- texto ----

@@ -13,6 +13,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stddef.h>
+#ifdef MIYOO
+#include <arm_neon.h>
+#endif
 
 extern uint8_t *g_tex[4], *g_texpal[6];
 
@@ -59,6 +63,7 @@ static Poli polis[2][MAX_POLIS];
 static int npolis[2], lista;  // lista = la que se está llenando (con los que quedan fuera de la vista)
 static int nvisibles[2];      // los que se ven (lo que cuenta la consola)
 static int swap_pendiente, swap_param;
+static int salta;  // MIYOO: esta escena no se va a pintar (gx_vblank): sus vértices no se calculan
 
 static Vert tira[4];   // vértices pendientes de formar polígono
 static int ntira, nvert_prim, impar;
@@ -70,6 +75,17 @@ static void identidad(float *m) {
 }
 
 static void mult(float *dst, const float *a, const float *b) {  // dst = a * b
+#ifdef MIYOO
+    float32x4_t b0 = vld1q_f32(b), b1 = vld1q_f32(b + 4), b2 = vld1q_f32(b + 8), b3 = vld1q_f32(b + 12), f[4];
+    for (int i = 0; i < 4; i++) {
+        float32x4_t q = vmulq_n_f32(b0, a[i * 4]);
+        q = vfmaq_f32(q, b1, vdupq_n_f32(a[i * 4 + 1]));
+        q = vfmaq_f32(q, b2, vdupq_n_f32(a[i * 4 + 2]));
+        f[i] = vfmaq_f32(q, b3, vdupq_n_f32(a[i * 4 + 3]));
+    }
+    for (int i = 0; i < 4; i++) vst1q_f32(dst + i * 4, f[i]);
+    return;
+#endif
     Mat r;
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++)
@@ -78,6 +94,7 @@ static void mult(float *dst, const float *a, const float *b) {  // dst = a * b
 }
 
 static void clip(float *m) { mult(m, pos, proj); }
+static int clip_vale;  // MIYOO: la de vertice() está al día
 
 // Aplica una matriz (cur = m * cur) según el modo
 static void aplica(const float *m, int tambien_vec) {
@@ -169,6 +186,17 @@ static float distancia(const Vert *v, int plano) {
 }
 
 static int recorta(Vert *v, int n) {
+#ifdef MIYOO  // lo normal: todo dentro (no hay nada que cortar) o todo fuera de un mismo plano
+    unsigned alguno = 0, todos = 63;
+    for (int i = 0; i < n; i++) {
+        const Vert *a = &v[i];
+        unsigned f = (a->w + a->x < 0) | (a->w - a->x < 0) << 1 | (a->w + a->y < 0) << 2 | (a->w - a->y < 0) << 3 |
+                     (a->w + a->z < 0) << 4 | (a->w - a->z < 0) << 5;
+        alguno |= f; todos &= f;
+    }
+    if (todos) return 0;
+    if (!alguno) return n;
+#endif
     Vert tmp[MAX_VERT_POLI + 6];
     Vert ent[MAX_VERT_POLI + 6];
     memcpy(ent, v, sizeof(Vert) * n);
@@ -195,8 +223,12 @@ static void emite(Vert *v, int n) {
     Poli *p = &polis[lista][npolis[lista]];
     // también los que quedan fuera de la vista (con n = 0): así la lista de una escena y la de la siguiente
     // tienen la misma forma y se pueden emparejar para las imágenes intermedias
+#ifdef MIYOO  // sin imágenes intermedias
+    p->ncrudo = 0;
+#else
     p->ncrudo = n <= 4 ? n : 0;
     if (n <= 4) memcpy(p->crudo, v, sizeof(Vert) * n);
+#endif
     memcpy(p->v, v, sizeof(Vert) * n);
     n = recorta(p->v, n);
     if (n < 3) n = 0;
@@ -213,8 +245,14 @@ static void emite(Vert *v, int n) {
 
 static void vertice(float x, float y, float z) {
     vx = x; vy = y; vz = z;
+    if (salta) return;
+#ifdef MIYOO  // la matriz solo cambia con las órdenes 10-1C (ejecuta)
+    static Mat c;
+    if (!clip_vale) { clip(c); clip_vale = 1; }
+#else
     Mat c;
     clip(c);
+#endif
     Vert v;
     v.x = x * c[0] + y * c[4] + z * c[8] + c[12];
     v.y = x * c[1] + y * c[5] + z * c[9] + c[13];
@@ -280,6 +318,7 @@ static int caja_dentro = 1;
 
 static void ejecuta(int cmd, const uint32_t *p) {
     Mat m;
+    if (cmd >= 0x10 && cmd <= 0x1C) clip_vale = 0;
     switch (cmd) {
     case 0x10: modo_mtx = p[0] & 3; break;
     case 0x11:  // PUSH
@@ -354,7 +393,7 @@ static void ejecuta(int cmd, const uint32_t *p) {
         aplica(m, 1);
         break;
     case 0x20: color15(p[0], &col_r, &col_g, &col_b); break;
-    case 0x21: normal(p[0]); break;
+    case 0x21: if (!salta) normal(p[0]); break;
     case 0x22: {
         float s = (float)(int16_t)(p[0] & 0xFFFF) / 16.0f, t = (float)(int16_t)(p[0] >> 16) / 16.0f;
         ts0 = s; tt0 = t;
@@ -476,6 +515,20 @@ static void fifo_escribe(uint32_t v) {
     }
 }
 
+#ifdef MIYOO  // muchas palabras seguidas: los parámetros se leen donde están
+void gx_lote(const uint32_t *p, uint32_t n) {
+    while (n) {
+        uint32_t k = cmd_actual >= 0 && !nparams ? (uint32_t)n_param[cmd_actual] : 0;
+        if (k && k <= n) {
+            ejecuta(cmd_actual, p);
+            p += k; n -= k;
+            cmd_actual = -1;
+            siguiente_orden();
+        } else { fifo_escribe(*p++); n--; }
+    }
+}
+#endif
+
 static uint32_t puerto_params[32];
 static int puerto_n, puerto_cmd = -1;
 
@@ -519,6 +572,7 @@ uint32_t gx_lee(uint32_t a) {
 }
 
 void gx_inicia(void) {
+    clip_vale = 0;
     identidad(proj); identidad(pos); identidad(vec); identidad(tex);
 }
 
@@ -678,7 +732,15 @@ typedef struct {  // polígono listo para pintar
     int n;
     uint32_t teximage, pltt;
     uint8_t modo, alfa, id, texturas, prof_igual, act_prof_trasl, translucido, niebla;
+#ifdef MIYOO
+    // pour raster_miyoo.h (après prepara_rapido)
+    const struct TexC_ *tc;
+    int16_t y0, y1;
+    uint8_t rapido, cte, blanco;
+    uint16_t plano, tab[3][32];
+#endif
 } PP;
+#define PP_VOLCADO offsetof(PP, niebla) + 1
 
 typedef struct {  // lo que necesita el hilo de pintar (copiado al empezar la escena)
     uint8_t io[0x400];
@@ -703,7 +765,7 @@ static Trabajo trabajo;
 static int esc = 1, AN = 256, AL = 192;
 static uint16_t color_buf[MAXP];   // RGB555
 static uint8_t alfa_buf[MAXP];     // 0..31 (0 = nada)
-static uint32_t prof_buf[MAXP];
+static uint32_t prof_buf[MAXP + 8];  // en la Miyoo con w-buffer: 1/w en float (raster_miyoo.h)
 static uint8_t id_buf[MAXP];
 // Sombras (las de los karts son volúmenes). Polígonos de modo 3, en dos partes:
 //  - la máscara (ID 0, caras de atrás): no pinta, marca los puntos donde falla la profundidad, es decir, donde el fondo
@@ -821,6 +883,9 @@ static void prepara(const Trabajo *tj, const Poli *lst, int n) {
     }
 }
 
+#ifdef MIYOO
+static uint16_t texel_c(const PP *p, int s, int t, int *alfa);  // con la caché
+#endif
 static void triangulo(const PP *p, const VP *A, const VP *B, const VP *C, int yb0, int yb1, const Trabajo *tj,
                       int capa_trasl) {
     float d = (B->x - A->x) * (C->y - A->y) - (C->x - A->x) * (B->y - A->y);
@@ -877,7 +942,17 @@ static void triangulo(const PP *p, const VP *A, const VP *B, const VP *C, int yb
             float w = 1.0f / iwp;
             // w-buffer: w no es lineal en pantalla (1/w sí), así que se usa el w ya corregido
             uint32_t zi = tj->wbuf ? (uint32_t)(w * 0x1000) : (uint32_t)((zC + l0 * zA + l1 * zB) * 0xFFFFFF);
+#ifdef MIYOO
+            uint32_t zg = zi;  // lo que se guarda
+            int detras;
+            if (tj->wbuf) {
+                float z0; memcpy(&z0, &prof_buf[i], 4); memcpy(&zg, &iwp, 4);
+                detras = p->prof_igual ? fabsf(iwp - z0) > 0.125f * iwp * z0 : !(iwp > z0 * 1.0000012f);
+            } else detras = p->prof_igual ? (zi > prof_buf[i] + 0x200 || zi + 0x200 < prof_buf[i]) : zi >= prof_buf[i];
+#else
+#define zg zi
             int detras = p->prof_igual ? (zi > prof_buf[i] + 0x200 || zi + 0x200 < prof_buf[i]) : zi >= prof_buf[i];
+#endif
             if (mascara) {
                 if (detras) sombra_buf[i] = 1;
                 continue;
@@ -907,7 +982,11 @@ static void triangulo(const PP *p, const VP *A, const VP *B, const VP *C, int yb
             if (p->texturas) {
                 float s = (sC + l0 * sA + l1 * sB) * w, t = (tC + l0 * tA + l1 * tB) * w;
                 int ta;
+#ifdef MIYOO
+                uint16_t tcol = texel_c(p, (int)floorf(s), (int)floorf(t), &ta);
+#else
                 uint16_t tcol = texel(p->teximage, p->pltt, (int)floorf(s), (int)floorf(t), &ta);
+#endif
                 int tr = (tcol & 31) * 2 + ((tcol & 31) ? 1 : 0);
                 int tg = ((tcol >> 5) & 31) * 2 + (((tcol >> 5) & 31) ? 1 : 0);
                 int tb = ((tcol >> 10) & 31) * 2 + (((tcol >> 10) & 31) ? 1 : 0);
@@ -944,9 +1023,9 @@ static void triangulo(const PP *p, const VP *A, const VP *B, const VP *C, int yb
                     col = (uint16_t)(nr | ng << 5 | nb << 10);
                     a5 = a5 > alfa_buf[i] ? a5 : alfa_buf[i];
                 }
-                if (p->act_prof_trasl) prof_buf[i] = zi;
+                if (p->act_prof_trasl) prof_buf[i] = zg;
             } else {
-                prof_buf[i] = zi;
+                prof_buf[i] = zg;
             }
             color_buf[i] = col;
             alfa_buf[i] = (uint8_t)a5;
@@ -954,6 +1033,10 @@ static void triangulo(const PP *p, const VP *A, const VP *B, const VP *C, int yb
         }
     }
 }
+
+#ifdef MIYOO
+#include "../miyoo/raster_miyoo.h"
+#endif
 
 static void pinta_banda(int yb0, int yb1) {
     const Trabajo *tj = &trabajo;
@@ -963,6 +1046,9 @@ static void pinta_banda(int yb0, int yb1) {
     uint32_t cz = (uint32_t)clear_prof * 0x200 + 0x1FF;
     uint16_t cc = gx_fondo_con_niebla(clear, cz);
     uint8_t ca = (clear >> 16) & 31, cid = (clear >> 24) & 63;
+#ifdef MIYOO
+    if (tj->wbuf) { float zf = 4096.0f / (float)cz; memcpy(&cz, &zf, 4); }
+#endif
     for (int i = yb0 * AN; i < (yb1 + 1) * AN; i++) {
         color_buf[i] = cc; alfa_buf[i] = ca; prof_buf[i] = cz; id_buf[i] = cid; sombra_buf[i] = 0;
     }
@@ -974,7 +1060,11 @@ static void pinta_banda(int yb0, int yb1) {
             int mascara = p->modo == 3 && p->id == 0;
             if (mascara && !en_mascara) memset(sombra_buf + yb0 * AN, 0, (size_t)(yb1 - yb0 + 1) * AN);
             en_mascara = mascara;
+#ifdef MIYOO
+            pinta_poli(p, yb0, yb1, tj, pasada);
+#else
             for (int j = 1; j + 1 < p->n; j++) triangulo(p, &p->v[0], &p->v[j], &p->v[j + 1], yb0, yb1, tj, pasada);
+#endif
         }
 }
 
@@ -982,11 +1072,21 @@ static void pinta_banda(int yb0, int yb1) {
 static HANDLE ev_banda_ir[NBANDAS], ev_banda_hecha[NBANDAS], ev_trabajo, ev_libre;
 static int nbandas = NBANDAS;  // tantas como núcleos menos uno (el del juego), como mucho NBANDAS
 
+static int banda_sig;
 static DWORD WINAPI hilo_banda(LPVOID arg) {
+    int apuntado = 0;
+    (void)apuntado;
     int b = (int)(intptr_t)arg;
     int filas = AL / nbandas;
     for (;;) {
+        if (!apuntado) { hilo_apunta(3 + b); apuntado = 1; }
         WaitForSingleObject(ev_banda_ir[b], INFINITE);
+#ifdef MIYOO  // 8 bandes de 24 lignes, prises au fur et à mesure : le travail se répartit tout seul
+        (void)filas;
+        for (int k; (k = __atomic_fetch_add(&banda_sig, 1, __ATOMIC_RELAXED)) < 8;) pinta_banda(k * 24, k * 24 + 23);
+        SetEvent(ev_banda_hecha[b]);
+        continue;
+#endif
         pinta_banda(b * filas, b == nbandas - 1 ? AL - 1 : b * filas + filas - 1);
         SetEvent(ev_banda_hecha[b]);
     }
@@ -1245,13 +1345,40 @@ int gl3d_pinta(const void *lista, int n, int tam_pp, const uint8_t *io, int wbuf
 
 static void pinta_todo(void) {
     if (g_gpu3d && gl3d_pinta(pp, npp, (int)sizeof(PP), trabajo.io, trabajo.wbuf, color_buf, alfa_buf, AN, AL)) return;
+#ifdef MIYOO
+    prepara_rapido(trabajo.wbuf);
+    __atomic_store_n(&banda_sig, 0, __ATOMIC_RELEASE);
+#endif
     for (int b = 0; b < nbandas; b++) SetEvent(ev_banda_ir[b]);
     WaitForMultipleObjects(nbandas, ev_banda_hecha, TRUE, INFINITE);
 }
 
+#ifdef MIYOO
+// MKDS_VUELCA_3D="escena%04d.bin:cada" (pruebas) : la scène prête à dessiner et son image, pour miyoo/banc3d.c
+static void vuelca_escena(void) {
+    static const char *e; static int mirado, cada = 100; static char ruta[200];
+    if (!mirado) {
+        mirado = 1; e = getenv("MKDS_VUELCA_3D");
+        if (e) { snprintf(ruta, sizeof ruta, "%s", e); char *c = strrchr(ruta, ':'); if (c) { *c = 0; cada = atoi(c + 1); } }
+    }
+    if (!e || npp < 50 || cont_frames % (uint64_t)cada) return;
+    char n[256]; snprintf(n, sizeof n, ruta, (int)cont_frames);
+    FILE *f = fopen(n, "wb");
+    if (!f) return;
+    static const uint8_t cero[0x20000];
+    fwrite(&npp, 4, 1, f); fwrite(&trabajo, sizeof trabajo, 1, f);
+    for (int i = 0; i < npp; i++) fwrite(&pp[i], PP_VOLCADO, 1, f);
+    for (int i = 0; i < 4; i++) fwrite(g_tex[i] ? g_tex[i] : cero, 1, 0x20000, f);
+    for (int i = 0; i < 6; i++) fwrite(g_texpal[i] ? g_texpal[i] : cero, 1, 0x4000, f);
+    fwrite(color_buf, 2, 256 * 192, f); fwrite(alfa_buf, 1, 256 * 192, f);
+    fclose(f);
+}
+#endif
+
 static double ms_imagen;  // lo que tarda en pintarse una imagen (media móvil), para las intermedias
 
 static DWORD WINAPI hilo_render(LPVOID arg) {
+    hilo_apunta(5);
     (void)arg;
     for (;;) {
         WaitForSingleObject(ev_trabajo, INFINITE);
@@ -1289,7 +1416,11 @@ static DWORD WINAPI hilo_render(LPVOID arg) {
         S->pantalla = trabajo.pantalla;
         prepara(&trabajo, lst, n);
         pinta_todo();
-        guarda_anterior(lst, n);
+#ifdef MIYOO
+        vuelca_escena();
+#else
+        guarda_anterior(lst, n);  // para las intermedias: en la Miyoo no hay
+#endif
         QueryPerformanceCounter(&t1);
         QueryPerformanceFrequency(&fr);
         {  // para MKDS_MIDE: cuánto tarda en pintarse una escena
@@ -1339,6 +1470,9 @@ static void arranca_hilos(void) {
     // (probado limitando el juego a 2 y 4 núcleos). MKDS_BANDAS=n las fija, para pruebas.
     nbandas = -1;
     for (; del_proceso; del_proceso &= del_proceso - 1) nbandas++;
+#ifdef MIYOO
+    nbandas = 2;  // les deux cœurs
+#endif
     if (getenv("MKDS_BANDAS")) nbandas = atoi(getenv("MKDS_BANDAS"));
     if (nbandas < 1) nbandas = 1;
     if (nbandas > NBANDAS) nbandas = NBANDAS;
@@ -1359,11 +1493,65 @@ static void arranca_hilos(void) {
 static volatile int fijo, indice_fijo;
 volatile uint32_t g_espera3d_ms;  // online8: lo que ha esperado el juego al 3D (traza de ritmo)
 
+static int en_captura;  // > 0: hay capturas en las últimas escenas pedidas
+int gx_swap_pendiente(void) { return swap_pendiente; }
+int gx_en_captura(void) { return en_captura; }
+void gx_fin_captura(void) { en_captura = 0; }
+#ifdef MIYOO
+#include "../miyoo/estado.h"
+void gx_estado(void) {  // la geometría; lo ya pintado y los hilos no hacen falta
+#define E(v) estado_apunta(&v, sizeof v)
+    E(proj); E(pos); E(vec); E(tex); E(pila_proj); E(pila_pos); E(pila_vec); E(pila_tex);
+    E(sp_proj); E(sp_pos); E(sp_tex); E(modo_mtx); E(error_pila);
+    E(attr_pendiente); E(attr); E(teximage); E(pltt_base); E(tipo_prim); E(vx); E(vy); E(vz);
+    E(col_r); E(col_g); E(col_b); E(ts); E(tt); E(ts0); E(tt0); E(dif_amb); E(spe_emi);
+    E(luz_dir); E(luz_col); E(brillo_tabla); E(vp_x1); E(vp_y1); E(vp_x2); E(vp_y2);
+    E(swap_pendiente); E(swap_param); E(tira); E(ntira); E(nvert_prim); E(impar);
+    E(fifo_cmds); E(fifo_ncmds); E(params); E(nparams); E(cmd_actual);
+    E(puerto_params); E(puerto_n); E(puerto_cmd); E(pos_res); E(vec_res); E(caja_dentro);
+#undef E
+}
+void gx_para(void) { if (ev_libre) WaitForSingleObject(ev_libre, INFINITE); }  // que acabe la escena que se está pintando
+void gx_sigue(void) { if (ev_libre) SetEvent(ev_libre); }
+void gx_tras_carga(void) {
+    clip_vale = 0;
+    npolis[lista] = nvisibles[lista] = 0;
+    salta = 1;  // la escena a medias no se pinta
+    fijo = 0; en_captura = 0;
+}
+#endif
+unsigned g_logica;  // escenas acabadas por el juego, pintadas o no: su velocidad de verdad
+#ifdef MIYOO
+// Salto de imágenes: la lógica del juego avanza una vez por escena, así que pintarlas todas cuando no da tiempo la frena.
+// Si va por debajo de 60/s se pinta una de cada MKDS_SALTO + 1. Nunca con la captura (3D en las dos pantallas).
+static int toca_saltar(int captura) {
+    static int max = -1, van;
+    static uint64_t antes;
+    static float media = 16;
+    if (max < 0) max = getenv("MKDS_SALTO") ? atoi(getenv("MKDS_SALTO")) : 1;
+    uint64_t t = GetTickCount64();
+    float d = (float)(t - antes);
+    antes = t;
+    if (d > 200) d = 200;
+    media += (d - media) / 16;
+    van = !captura && media > 17.5f && van < max ? van + 1 : 0;
+    return van > 0;
+}
+#endif
 void gx_vblank(const uint8_t *io9) {
     int captura = (io9[0x67] & 0x80) != 0;
     if (!captura) fijo = 0;
     if (!swap_pendiente) return;
     swap_pendiente = 0;
+    g_logica++;
+#ifdef MIYOO
+    int era = salta;
+    salta = toca_saltar(captura);  // la que empieza ahora
+    if (era) { npolis[lista] = nvisibles[lista] = 0; if (!captura) return; }
+#endif
+    // Si el juego llega tarde, alguna escena sale sin captura en plena presentación: hacen falta tres seguidas para darla
+    // por acabada (si no, esa imagen salía por el camino normal en la pantalla equivocada: el parpadeo).
+    if (captura) en_captura = 3; else if (en_captura) en_captura--;
     if (!ev_trabajo) arranca_hilos();
     // Con la captura de pantalla encendida (3D en las dos pantallas: presentación del circuito, ceremonia)
     // el juego alterna cada fotograma la vista de arriba y la de abajo. Ahí la escena se pinta al momento:

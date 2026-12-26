@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+extern volatile uint32_t g_vram_gen;  // video.c
 uint8_t g_main[0x400000];
 uint8_t g_itcm[0x8000];
 uint8_t g_dtcm[0x4000];
@@ -39,6 +40,14 @@ uint8_t g_extra[0x200000];
 #define RAM_O_EXTRA(a) ((a) & 0x800000 ? g_extra + ((a) & (sizeof g_extra - 1)) : g_main + ((a) & 0x3FFFFF))
 
 // ---- ARM9 --------------------------------------------------------------------
+static inline __attribute__((always_inline)) void pon(uint8_t *p, uint32_t v, int n) {
+    if (n == 4) memcpy(p, &v, 4); else if (n == 2) memcpy(p, &v, 2); else *p = (uint8_t)v;
+}
+static inline __attribute__((always_inline)) uint32_t saca(const uint8_t *p, int n) {
+    uint32_t v = 0;
+    if (n == 4) memcpy(&v, p, 4); else if (n == 2) memcpy(&v, p, 2); else v = *p;
+    return v;
+}
 static uint8_t *ptr9(uint32_t a) {
     if ((uint32_t)(a - g_dtcm_base) < 0x4000) return g_dtcm + (a - g_dtcm_base);
     switch (a >> 24) {
@@ -54,7 +63,7 @@ static uint8_t *ptr9(uint32_t a) {
 
 static uint32_t lee9(uint32_t a, int n) {
     uint8_t *p = ptr9(a);
-    if (p) { uint32_t v = 0; memcpy(&v, p, n); return v; }
+    if (p) return saca(p, n);
     if ((a >> 24) == 4) return io9_rd(a, n);
     return 0;
 }
@@ -67,6 +76,11 @@ void vram_depura(void) {
 }
 
 static void escribe9(uint32_t a, uint32_t v, int n) {
+#ifdef MIYOO  // órdenes del motor 3D: directas
+    extern volatile uint32_t g_actividad;
+    extern void gx_escribe(uint32_t a, uint32_t v);
+    if (a - 0x04000400u < 0x200 && n == 4) { g_actividad++; gx_escribe(a, v); return; }
+#endif
     uint8_t *p = ptr9(a);
     static int vigila = -1;  // DEPURACIÓN (MKDS_VIGILA_IRQ): quién escribe en la tabla de interrupciones (DTCM+8)
     if (vigila < 0) vigila = getenv("MKDS_VIGILA_IRQ") != NULL;
@@ -76,7 +90,11 @@ static void escribe9(uint32_t a, uint32_t v, int n) {
         if (veces++ < 300)
             fprintf(stderr, "[vigila] escribe %08X = %08X (%d) en %08X, lr %08X\n", a, v, n, ds_arm9_reg(16), ds_arm9_reg(14));
     }
-    if (p) { memcpy(p, &v, n); return; }
+    if (p) {
+        pon(p, v, n);
+        if ((a >> 23) == 0xD) g_vram_gen++;  // 0x068xxxxx: por ahí se cargan las texturas y sus paletas
+        return;
+    }
     if ((a >> 24) == 4) { io9_wr(a, v, n); return; }
     if ((a >> 24) == 6) {
         vram_perdidas++;
@@ -85,12 +103,21 @@ static void escribe9(uint32_t a, uint32_t v, int n) {
     }
 }
 
-uint32_t mem_rd8(uint32_t a) { return lee9(a, 1); }
-uint32_t mem_rd16(uint32_t a) { return lee9(a, 2); }
-uint32_t mem_rd32(uint32_t a) { return lee9(a, 4); }
-void mem_wr8(uint32_t a, uint32_t v) { escribe9(a, v, 1); }
-void mem_wr16(uint32_t a, uint32_t v) { escribe9(a, v, 2); }
-void mem_wr32(uint32_t a, uint32_t v) { escribe9(a, v, 4); }
+#ifdef MIYOO  // lo más usado (la pila en la DTCM), sin pasar por el caso general ni por memcpy con tamaño variable
+#define LEE9(t, a) { t v; memcpy(&v, g_dtcm + ((a) - g_dtcm_base), sizeof v); return v; }
+#define ESC9(t, a, x) { t v_ = (t)(x); memcpy(g_dtcm + ((a) - g_dtcm_base), &v_, sizeof v_); return; }
+#define EN_DTCM(a) ((uint32_t)((a) - g_dtcm_base) < 0x3FFD)
+#else
+#define EN_DTCM(a) 0
+#define LEE9(t, a) {}
+#define ESC9(t, a, x) {}
+#endif
+uint32_t mem_rd8(uint32_t a) { if (EN_DTCM(a)) LEE9(uint8_t, a) return lee9(a, 1); }
+uint32_t mem_rd16(uint32_t a) { if (EN_DTCM(a)) LEE9(uint16_t, a) return lee9(a, 2); }
+uint32_t mem_rd32(uint32_t a) { if (EN_DTCM(a)) LEE9(uint32_t, a) return lee9(a, 4); }
+void mem_wr8(uint32_t a, uint32_t v) { if (EN_DTCM(a)) ESC9(uint8_t, a, v) escribe9(a, v, 1); }
+void mem_wr16(uint32_t a, uint32_t v) { if (EN_DTCM(a)) ESC9(uint16_t, a, v) escribe9(a, v, 2); }
+void mem_wr32(uint32_t a, uint32_t v) { if (EN_DTCM(a)) ESC9(uint32_t, a, v) escribe9(a, v, 4); }
 
 // ---- ARM7 --------------------------------------------------------------------
 static uint8_t *ptr7(uint32_t a) {
@@ -105,13 +132,13 @@ static uint8_t *ptr7(uint32_t a) {
 
 static uint32_t lee7(uint32_t a, int n) {
     uint8_t *p = ptr7(a);
-    if (p) { uint32_t v = 0; memcpy(&v, p, n); return v; }
+    if (p) return saca(p, n);
     if ((a >> 24) == 4) return io7_rd(a, n);
     return 0;
 }
 static void escribe7(uint32_t a, uint32_t v, int n) {
     uint8_t *p = ptr7(a);
-    if (p) { memcpy(p, &v, n); return; }
+    if (p) { pon(p, v, n); return; }
     if ((a >> 24) == 4) io7_wr(a, v, n);
 }
 
