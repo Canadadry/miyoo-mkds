@@ -1,0 +1,11 @@
+#!/bin/sh
+# Mario Kart DS : raccourci des Ports d'Onion ; le jeu est dans App/MarioKartDS.
+APP=/mnt/SDCARD/App/MarioKartDS
+# pour ~Import ports (Emu/PORTS/import.sh)
+GameName="Mario Kart DS"
+GameDir="../../../App/MarioKartDS"
+GameDataFile="launch.sh"
+# écran en 752x560 sur Mini v4 et Flip (runtime.sh cherche cette ligne)
+FullResolution=1
+cd "$APP" || exit 1
+exec sh "$APP/launch.sh"

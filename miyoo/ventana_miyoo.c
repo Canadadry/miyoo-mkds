@@ -47,25 +47,26 @@ int64_t ventana_reloj(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); retu
 
 typedef struct { int x, y, w, h; } Rect;
 
-// écran DS -> rectangle, au plus proche voisin ; les lignes répétées sont recopiées
+// La dalle est montée à l'envers et le SDL d'Onion ne la retourne pas : on tourne de 180 degrés
+// (MKDS_GIRA=0 : tel quel).
+static int gira = 1;
+
+// écran DS -> rectangle, au plus proche voisin. La mémoire de l'écran n'est pas en cache, la relire coûtait
+// 36 ms par image : chaque ligne se prépare en RAM, puis se copie autant de fois qu'il faut.
 static void pinta(const uint32_t *src, Rect r) {
     static uint16_t mapa[1280];
-    static int mapa_w;
+    static uint32_t linea[1280];
     if (r.w <= 0 || r.w > 1280) return;
-    if (mapa_w != r.w) {
-        for (int x = 0; x < r.w; x++) mapa[x] = (uint16_t)((x * 2 + 1) * DW / (r.w * 2));
-        mapa_w = r.w;
-    }
-    int antes = -1;
-    uint8_t *base = (uint8_t *)pantalla->pixels + r.y * pantalla->pitch + r.x * 4;
+    for (int x = 0; x < r.w; x++) mapa[gira ? r.w - 1 - x : x] = (uint16_t)((x * 2 + 1) * DW / (r.w * 2));
+    int antes = -1, x0 = gira ? pantalla->w - r.x - r.w : r.x;
     for (int y = 0; y < r.h; y++) {
-        uint32_t *d = (uint32_t *)(base + y * pantalla->pitch);
-        int sy = (y * 2 + 1) * DH / (r.h * 2);
-        if (sy == antes) { memcpy(d, (uint8_t *)d - pantalla->pitch, (size_t)r.w * 4); continue; }
-        antes = sy;
-        const uint32_t *s = src + sy * DW;
-        __builtin_prefetch(s + DW);
-        for (int x = 0; x < r.w; x++) d[x] = s[mapa[x]];
+        int sy = (y * 2 + 1) * DH / (r.h * 2), dy = gira ? pantalla->h - 1 - r.y - y : r.y + y;
+        if (sy != antes) {
+            const uint32_t *s = src + sy * DW;
+            for (int x = 0; x < r.w; x++) linea[x] = s[mapa[x]];
+            antes = sy;
+        }
+        memcpy((uint8_t *)pantalla->pixels + dy * pantalla->pitch + x0 * 4, linea, (size_t)r.w * 4);
     }
 }
 
@@ -84,8 +85,10 @@ static void cruz(Rect r) {  // le curseur du stylet
             uint32_t c = g_lapiz ? 0xFFFF40 : g ? 0x000000 : 0xFFFFFF;
             int x[2] = {cx + k, cx + g}, y[2] = {cy + g, cy + k};
             for (int j = 0; j < 2; j++)
-                if (x[j] >= 0 && x[j] < pantalla->w && y[j] >= 0 && y[j] < pantalla->h)
-                    ((uint32_t *)((uint8_t *)pantalla->pixels + y[j] * pantalla->pitch))[x[j]] = c;
+                if (x[j] >= 0 && x[j] < pantalla->w && y[j] >= 0 && y[j] < pantalla->h) {
+                    int px = gira ? pantalla->w - 1 - x[j] : x[j], py = gira ? pantalla->h - 1 - y[j] : y[j];
+                    ((uint32_t *)((uint8_t *)pantalla->pixels + py * pantalla->pitch))[px] = c;
+                }
         }
 }
 
@@ -150,6 +153,8 @@ void ventana_inicia(void) {
     const char *d = getenv("MKDS_DISPOSICION");
     if (d) disposicion = atoi(d) & 3;
     if (oculto) return;
+    const char *gi = getenv("MKDS_GIRA");
+    if (gi) gira = atoi(gi);
     int w = 640, h = 480, fd = open("/dev/fb0", O_RDONLY);
     if (fd >= 0) {
         struct fb_var_screeninfo v;
