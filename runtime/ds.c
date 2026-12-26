@@ -290,12 +290,14 @@ static void actualiza(void) {
 #ifdef MIYOO
     // 3D en las dos pantallas: el juego cambia de pantalla en cada VBlank aunque su escena no esté lista. A una escena cada
     // dos VBlank todas caían en la misma y la otra se quedaba congelada: el ARM9 no ve la VBlank hasta tener su escena.
-    // El ARM7 (sonido) sí. Ocho seguidas sin escena: ya no es la presentación (una carga).
+    // El ARM7 (sonido) sí. Treinta seguidas sin escena: ya no es la presentación (una carga). Con ocho, un tirón
+    // bastaba para soltarla antes de tiempo y las dos vistas salían cambiadas una imagen.
     extern int gx_en_captura(void), gx_swap_pendiente(void);
     extern void gx_fin_captura(void);
     static int retenidas;
     if (frame != frame_visto && gx_en_captura() && !gx_swap_pendiente()) {
-        if (++retenidas < 8) {
+        if (retenidas == 29 && getenv("MKDS_TRAZA_CAP")) fprintf(stderr, "[tirón] fotograma %u, VBlank soltada sin escena\n", (unsigned)frame);
+        if (++retenidas < 30) {
             frame_visto = frame;
             if (hw[1].dispstat & 8) irq(1, 1);
             dma_momento(1, 1);
@@ -413,7 +415,13 @@ static void actualiza(void) {
             uint64_t es = gx_frames(), hace = frame - f_montaje;
             int toca = es != escena_vista ? hace >= 2 : hace >= (frame - f_escena < 30 ? 4 : 2);
             if (es != escena_vista) f_escena = frame;
-            if (gx_en_captura() && frame - f_captura < 20) toca = 0;
+            // (un segundo: con 20 fotogramas, un tirón en plena presentación enseñaba la copia de la otra vista)
+            if (gx_en_captura() && frame - f_captura < 60) {
+                static int traza = -1;
+                if (traza < 0) traza = getenv("MKDS_TRAZA_CAP") != NULL;
+                if (traza && toca && frame - f_captura >= 20) fprintf(stderr, "[tirón] fotograma %u, %u sin escena\n", (unsigned)frame, (unsigned)(frame - f_captura));
+                toca = 0;
+            }
             if (toca) {
                 int antes = g_fotos_saltadas;
                 video_dibuja_aparte(hw[0].io);

@@ -64,10 +64,17 @@ typedef struct {
 } Poli;
 
 #define MAX_POLIS 4096
+#ifdef MIYOO
+#define GEO_L if (!geo) geo_lista = lista;
+#else
+#define GEO_L geo_lista = lista;
+#endif
 static Poli polis[3][MAX_POLIS];
 static int npolis[3], lista;  // lista = la que se está llenando (con los que quedan fuera de la vista)
 static int nvisibles[3];      // los que se ven (lo que cuenta la consola)
 static int swap_pendiente, swap_param;
+static int geo_lista;  // la que llena ejecuta() (en la Miyoo, con retraso: geo_miyoo.h)
+static int salta_j;    // lo mismo que salta, para la escena que está preparando el juego
 static int salta;  // MIYOO: esta escena no se va a pintar (gx_vblank): sus vértices no se calculan
 
 static Vert tira[4];   // vértices pendientes de formar polígono
@@ -224,8 +231,8 @@ static int recorta(Vert *v, int n) {
 }
 
 static void emite(Vert *v, int n) {
-    if (npolis[lista] >= MAX_POLIS) return;
-    Poli *p = &polis[lista][npolis[lista]];
+    if (npolis[geo_lista] >= MAX_POLIS) return;
+    Poli *p = &polis[geo_lista][npolis[geo_lista]];
     // también los que quedan fuera de la vista (con n = 0): así la lista de una escena y la de la siguiente
     // tienen la misma forma y se pueden emparejar para las imágenes intermedias
 #ifdef MIYOO  // sin imágenes intermedias
@@ -237,7 +244,7 @@ static void emite(Vert *v, int n) {
     memcpy(p->v, v, sizeof(Vert) * n);
     n = recorta(p->v, n);
     if (n < 3) n = 0;
-    else nvisibles[lista]++;
+    else nvisibles[geo_lista]++;
     p->n = n;
     p->attr = attr;
     p->teximage = teximage;
@@ -245,7 +252,7 @@ static void emite(Vert *v, int n) {
     int alfa = (attr >> 16) & 31;
     int fmt = (teximage >> 26) & 7;
     p->translucido = (alfa > 0 && alfa < 31) || fmt == 1 || fmt == 6;
-    npolis[lista]++;
+    npolis[geo_lista]++;
 }
 
 static void vertice(float x, float y, float z) {
@@ -521,7 +528,9 @@ static void fifo_escribe(uint32_t v) {
 }
 
 #ifdef MIYOO  // muchas palabras seguidas: los parámetros se leen donde están
+#include "../miyoo/geo_miyoo.h"
 void gx_lote(const uint32_t *p, uint32_t n) {
+    if (geo) { geo_lote(p, n); return; }
     while (n) {
         uint32_t k = cmd_actual >= 0 && !nparams ? (uint32_t)n_param[cmd_actual] : 0;
         if (k && k <= n) {
@@ -537,16 +546,25 @@ void gx_lote(const uint32_t *p, uint32_t n) {
 static uint32_t puerto_params[32];
 static int puerto_n, puerto_cmd = -1;
 
+static void orden_suelta(int cmd, const uint32_t *p) {
+#ifdef MIYOO
+    if (geo) { geo_orden(cmd, p); return; }
+#endif
+    ejecuta(cmd, p);
+}
 void gx_escribe(uint32_t a, uint32_t v) {
+#ifdef MIYOO
+    if (a < 0x04000440 && geo) { geo_lote(&v, 1); return; }
+#endif
     if (a < 0x04000440) { fifo_escribe(v); return; }
     if (a >= 0x04000600) return;
     int cmd = (int)((a - 0x04000400) >> 2);
     if (!orden_valida[cmd]) return;
-    if (n_param[cmd] == 0) { ejecuta(cmd, puerto_params); return; }
+    if (n_param[cmd] == 0) { orden_suelta(cmd, puerto_params); return; }
     if (puerto_cmd != cmd) { puerto_cmd = cmd; puerto_n = 0; }
     puerto_params[puerto_n++] = v;
     if (puerto_n >= n_param[cmd]) {
-        ejecuta(cmd, puerto_params);
+        orden_suelta(cmd, puerto_params);
         puerto_n = 0;
         puerto_cmd = -1;
     }
@@ -554,6 +572,11 @@ void gx_escribe(uint32_t a, uint32_t v) {
 
 uint32_t gx_lee(uint32_t a) {
     Mat c;
+#ifdef MIYOO
+    if (geo && (a & ~3u) == 0x04000600)
+        return 2 | (uint32_t)(gs_sp & 31) << 8 | (uint32_t)gs_sp_proj << 13 | (uint32_t)gs_error << 15 | 0x06000000;
+    if (geo) { extern unsigned g_geo_lee; g_geo_lee++; geo_todo(); }
+#endif
     switch (a & ~3u) {
     case 0x04000600:  // GXSTAT: FIFO vacía, nada ocupado
         return (uint32_t)caja_dentro << 1 | (uint32_t)(sp_pos & 31) << 8 | (uint32_t)sp_proj << 13 |
@@ -576,7 +599,11 @@ uint32_t gx_lee(uint32_t a) {
     return 0;
 }
 
+unsigned g_geo_lee;  // relecturas que obligaron a ponerse al día
 void gx_inicia(void) {
+#ifdef MIYOO
+    geo_inicia();
+#endif
     clip_vale = 0;
     identidad(proj); identidad(pos); identidad(vec); identidad(tex);
 }
@@ -1385,11 +1412,12 @@ static void vuelca_escena(void) {
 // dejaba parado el núcleo del dibujo hasta dos escenas después. Si llega otra más nueva, ocupa su sitio.
 static pthread_mutex_t m_pend = PTHREAD_MUTEX_INITIALIZER;
 static Trabajo pendiente;
+static unsigned trabajo_seg, pendiente_seg;  // su escena en geo_miyoo.h
 static int hay_pendiente, pintando;
 static int sigue_pendiente(void) {  // hilo de dibujo, al acabar una: 1 si ya tiene otra
     pthread_mutex_lock(&m_pend);
     int hay = hay_pendiente;
-    if (hay) { memcpy(&trabajo, &pendiente, sizeof trabajo); hay_pendiente = 0; }
+    if (hay) { memcpy(&trabajo, &pendiente, sizeof trabajo); trabajo_seg = pendiente_seg; hay_pendiente = 0; }
     else if (pintando) { pintando = 0; SetEvent(ev_libre); }
     pthread_mutex_unlock(&m_pend);
     return hay;
@@ -1407,6 +1435,13 @@ static DWORD WINAPI hilo_render(LPVOID arg) {
         WaitForSingleObject(ev_trabajo, INFINITE);
         LARGE_INTEGER t0, t1, fr;
         QueryPerformanceCounter(&t0);
+#ifdef MIYOO
+        if (geo) {
+            geo_hasta(trabajo_seg);
+            const int *q = seg[trabajo_seg % NSEG].vp;
+            trabajo.vp_x1 = q[0]; trabajo.vp_y1 = q[1]; trabajo.vp_x2 = q[2]; trabajo.vp_y2 = q[3];
+        }
+#endif
         const Poli *lst = polis[trabajo.lst];
         int n = npolis[trabajo.lst];
         int otra = (salida_actual + 1) % NSAL;
@@ -1533,20 +1568,23 @@ void gx_estado(void) {  // la geometría; lo ya pintado y los hilos no hacen fal
     E(col_r); E(col_g); E(col_b); E(ts); E(tt); E(ts0); E(tt0); E(dif_amb); E(spe_emi);
     E(luz_dir); E(luz_col); E(brillo_tabla); E(vp_x1); E(vp_y1); E(vp_x2); E(vp_y2);
     E(swap_pendiente); E(swap_param); E(tira); E(ntira); E(nvert_prim); E(impar);
+    E(gs_modo); E(gs_sp); E(gs_sp_proj); E(gs_error); E(paq); E(paq_n); E(paq_total);
     E(fifo_cmds); E(fifo_ncmds); E(params); E(nparams); E(cmd_actual);
     E(g_logica); E(cont_frames);
     E(puerto_params); E(puerto_n); E(puerto_cmd); E(pos_res); E(vec_res); E(caja_dentro);
 #undef E
 }
-void gx_para(void) { if (ev_libre) WaitForSingleObject(ev_libre, INFINITE); }  // que acabe la escena que se está pintando
+void gx_para(void) { if (ev_libre) WaitForSingleObject(ev_libre, INFINITE); geo_todo(); }  // que acabe la escena que se está pintando
 void gx_sigue(void) { if (ev_libre) SetEvent(ev_libre); }
 void gx_tras_carga(void) {
     clip_vale = 0;
-    npolis[lista] = nvisibles[lista] = 0;
-    salta = 1;  // la escena a medias no se pinta
+    npolis[lista] = nvisibles[lista] = 0; GEO_L
+    salta = salta_j = 1;  // la escena a medias no se pinta
+    geo_e = g_h; seg[g_h % NSEG].n = seg[g_h % NSEG].hecho = 0;
     fijo = 0; en_captura = 0;
 }
 #endif
+unsigned g_rescatadas;
 unsigned g_logica;  // escenas acabadas por el juego, pintadas o no: su velocidad de verdad
 #ifdef MIYOO
 // Salto de imágenes: la lógica del juego avanza una vez por escena, así que pintarlas todas cuando no da tiempo la frena.
@@ -1579,12 +1617,17 @@ void gx_vblank(const uint8_t *io9) {
     swap_pendiente = 0;
     g_logica++;
 #ifdef MIYOO
-    int era = salta;
-    salta = toca_saltar(captura);  // la que empieza ahora
+    int era = salta_j;
+    // Se iba a saltar, pero resulta que es de la presentación: vacía saldría un fotograma del color del cielo
+    if (era && captura && geo) { era = 0; g_rescatadas++; }
+    unsigned esta = geo ? geo_cierra(era) : 0;
+    salta_j = toca_saltar(captura || en_captura);  // la que empieza ahora
+    if (!geo) salta = salta_j;
     if (era) { npolis[lista] = nvisibles[lista] = 0; if (!captura) return; }
 #endif
     // Si el juego llega tarde, alguna escena sale sin captura en plena presentación: hacen falta tres seguidas para darla
     // por acabada (si no, esa imagen salía por el camino normal en la pantalla equivocada: el parpadeo).
+    if (!captura && en_captura && getenv("MKDS_TRAZA_CAP")) fprintf(stderr, "[tirón] escena %u sin captura\n", g_logica);
     if (captura) en_captura = 3; else if (en_captura) en_captura--;
     if (!ev_trabajo) arranca_hilos();
     // Con la captura de pantalla encendida (3D en las dos pantallas: presentación del circuito, ceremonia)
@@ -1603,8 +1646,10 @@ void gx_vblank(const uint8_t *io9) {
             pendiente.doble = pendiente.vista = 0;
             pendiente.interp = 1;
             cont_saltadas += hay_pendiente;
+            if (geo && hay_pendiente && esta - pendiente_seg < NSEG) seg[pendiente_seg % NSEG].salta = 1;  // la que se tira
             hay_pendiente = 1;
-            lista = libre;
+            pendiente_seg = esta;
+            lista = libre; GEO_L
             npolis[lista] = nvisibles[lista] = 0;
             pthread_mutex_unlock(&m_pend);
             return;
@@ -1621,7 +1666,10 @@ void gx_vblank(const uint8_t *io9) {
         return;
     }
     rellena(&trabajo, io9);
-    lista = lista ? 0 : 1;  // otra lista se empieza a llenar ya (aquí no hay ninguna más en uso)
+#ifdef MIYOO
+    trabajo_seg = esta;
+#endif
+    lista = lista ? 0 : 1; GEO_L  // otra lista se empieza a llenar ya (aquí no hay ninguna más en uso)
     npolis[lista] = nvisibles[lista] = 0;
     // Con la captura encendida (presentación) el juego alterna las pantallas cada fotograma (POWCNT1 bit 15). Si
     // alterna de verdad, cada vista se interpola con su escena anterior; con otros usos de la captura, sin intermedias
@@ -1658,6 +1706,10 @@ const uint8_t *gx_fin_alfa(int i) { return esc > 1 ? salidas[i].hd_alfa : salida
 uint64_t gx_frames(void) { return cont_frames; }
 
 void gx_depura(void) {
+    extern unsigned g_rescatadas;
     fprintf(stderr, "    3D: %d polígonos pintados en la última escena, %llu escenas saltadas por ir lento\n",
             polis_ultima, (unsigned long long)cont_saltadas);
+#ifdef MIYOO
+    fprintf(stderr, "    3D: %u escenas de la presentación que se iban a saltar\n", g_rescatadas);
+#endif
 }

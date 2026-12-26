@@ -968,7 +968,7 @@ int video_presentacion(uint32_t *arriba, uint32_t *abajo) {
     antes = a_arriba;
     static int traza = -1;
     if (traza < 0) traza = getenv("MKDS_TRAZA_CAP") != NULL;
-    if (traza) fprintf(stderr, "[cap] A %s, escena %d pedida con %s, alternas %d\n", a_arriba ? "arriba" : "abajo", P,
+    if (traza) fprintf(stderr, "[cap] f%u A %s, escena %d pedida con %s, alternas %d\n", (unsigned)(t_antes & 0xFFFFFF), a_arriba ? "arriba" : "abajo", P,
                        gx_pantalla(P) ? "arriba" : "abajo", alternas);
     if (alternas < 2) {
         memcpy(vista[1], arriba, sizeof vista[1]); memcpy(vista[0], abajo, sizeof vista[0]);
