@@ -103,9 +103,53 @@ static void cruz(Rect r) {  // le curseur du stylet
         }
 }
 
+// ---- accélération automatique (option du menu) ----
+// Le kart avance tout seul ; A l'arrête, B freine comme d'habitude. En échange, pas de super départ. Le jeu dit où il en
+// est (mêmes adresses que discord.c) :
+//   *(0217561C)  0 hors course ; +0 images depuis le GO (0 avant, figé pendant la pause du jeu) ;
+//                puis un bloc de 0x8C par kart : +14 course finie, +44 bit 0 = le joueur, +50 place (4 bits)
+//   *(021759C0)  la course : +3D1 joueurs humains (0 : la démonstration de l'écran-titre, à ne pas toucher)
+static volatile int acel_auto;
+#define ACEL_FICHERO "acceleration_auto"
+static void acel_pon(int si) {  // gardé d'une partie à l'autre
+    acel_auto = si;
+    if (!si) { remove(ACEL_FICHERO); return; }
+    FILE *f = fopen(ACEL_FICHERO, "w");
+    if (f) fclose(f);
+}
+static uint16_t acelera(uint16_t in) {  // in : boutons de la DS, bit 0 = A, bit 1 = B, 0 = enfoncé
+    extern uint8_t g_main[0x400000];
+    extern int gx_en_captura(void);
+    static uint32_t antes; static int quieto, pulso;
+    if (!acel_auto) return in;
+    uint32_t k; memcpy(&k, g_main + (0x0217561C & 0x3FFFFF), 4);
+    if (k >> 22 != 0x02000000u >> 22 || (k & 0x3FFFFF) > 0x400000 - 8 * 0x8C) return in;
+    uint32_t c; memcpy(&c, g_main + (0x021759C0 & 0x3FFFFF), 4);
+    if (c >> 22 != 0x02000000u >> 22 || (c & 0x3FFFFF) > 0x400000 - 0x400 || !g_main[(c & 0x3FFFFF) + 0x3D1]) return in;
+    int corre = 0;  // le joueur est en course
+    for (int i = 0; i < 8 && !corre; i++) {
+        const uint8_t *e = g_main + (k & 0x3FFFFF) + i * 0x8C;
+        uint32_t fin, f; memcpy(&fin, e + 0x14, 4); memcpy(&f, e + 0x44, 4);
+        int puesto = e[0x50] & 15;
+        corre = (f & 1) && puesto >= 1 && puesto <= 8 && !fin;
+    }
+    uint32_t t; memcpy(&t, g_main + (k & 0x3FFFFF), 4);
+    quieto = t == antes ? quieto + 1 : 0;
+    antes = t;
+    if (!corre || t > 60 * 60 * 60) return in;  // (plus d'une heure : la mémoire d'une course déjà finie)
+    int a = !(in & 1);
+    if (t < 15) {  // compte à rebours : A ne dure que 3 images, assez pour un menu, pas pour un super départ
+        if (gx_en_captura()) return in;  // la présentation du circuit
+        pulso = a ? pulso + 1 : 0;
+        return pulso > 3 || t ? in | 1 : in;
+    }
+    if (quieto > 8) return in;  // pause du jeu : A y sert à choisir
+    return a || !(in & 2) ? in | 1 : in & ~1;
+}
+
 // ---- menu -------------------------------------------------------------------
 // Le jeu est figé tant qu'il est ouvert (pausa, plus bas).
-enum { M_REPRENDRE, M_SAUVER, M_CHARGER, M_DISPOSITION, M_INVERSER, M_STYLET, M_QUITTER, M_N };
+enum { M_REPRENDRE, M_SAUVER, M_CHARGER, M_DISPOSITION, M_INVERSER, M_STYLET, M_ACCEL, M_QUITTER, M_N };
 static volatile int menu_abierto, menu_sel;
 #define N_ETATS 9
 static volatile int etat_n = 1, pedido;  // pedido : 1 sauver, 2 charger
@@ -147,6 +191,7 @@ static void pinta_menu(void) {
         case M_DISPOSITION: snprintf(l, sizeof l, "ECRANS: < %s >", disp[disposicion]); break;
         case M_INVERSER: strcpy(l, "INVERSER HAUT / BAS (R2)"); break;
         case M_STYLET: snprintf(l, sizeof l, "STYLET (L2): %s", modo_lapiz ? "OUI" : "NON"); break;
+        case M_ACCEL: snprintf(l, sizeof l, "ACCELERATION AUTO: %s", acel_auto ? "OUI" : "NON"); break;
         default: strcpy(l, "QUITTER LE JEU");
         }
         if (k == sel) caja(x + 10, y + 20 + k * 36, w - 20, 32, 0xC02020);
@@ -317,6 +362,8 @@ void ventana_inicia(void) {
     perfil_inicia();
     oculto = getenv("MKDS_OCULTO") != NULL;
     con_capturas = getenv("MKDS_CAPTURA") != NULL;
+    acel_auto = access(ACEL_FICHERO, F_OK) == 0;
+    if (getenv("MKDS_ACELERA")) acel_auto = atoi(getenv("MKDS_ACELERA"));
     const char *d = getenv("MKDS_DISPOSICION");
     if (d) disposicion = atoi(d) & 3;
     if (oculto) return;
@@ -383,6 +430,11 @@ static int tecla_menu(int k) {
         return 1;
     }
     if (menu_sel == M_DISPOSITION) { disposicion = (disposicion + (d ? d : 1)) & 3; cambio = 3; return 1; }
+    if (menu_sel == M_ACCEL) {
+        acel_pon(!acel_auto);
+        strcpy(aviso, acel_auto ? "A = ARRET, PAS DE SUPER DEPART" : "");
+        return 1;
+    }
     if (d) return 1;
     if (menu_sel == M_QUITTER) { fprintf(stderr, "[ventana] menu : quitter\n"); exit(0); }
     if (menu_sel == M_INVERSER) principal = !principal;
@@ -476,7 +528,8 @@ static void pausa(void) {
     ds_pausa(0);
 }
 
-// Tests sans écran : MKDS_PRUEBA_ETAT="s600 p700 c900" : à la VBlank 600 sauver, à la 700 une pause de 4 s, à la 900 charger
+// Tests sans écran : MKDS_PRUEBA_ETAT="s600 p700 c900" : à la VBlank 600 sauver, à la 700 une pause de 4 s, à la 900 charger ;
+// m650 : copier la mémoire du jeu dans mem_00650.bin
 static void prueba_etat(void) {
     static uint32_t van;  // hors de l'état : une lecture ne le recule pas
     static const char *g; static int mirado;
@@ -501,6 +554,24 @@ static void prueba_etat(void) {
                     }
                 return;
             }
+            if (que == 'l') {  // accélération automatique : ouvrir le menu, changer l'option, le dessiner dans menu.bmp, le fermer
+                static const int t[] = {SDLK_ESCAPE, SDLK_DOWN, SDLK_DOWN, SDLK_DOWN, SDLK_DOWN, SDLK_DOWN, SDLK_DOWN, SDLK_SPACE};
+                fprintf(stderr, "[prueba] option au départ : %d\n", acel_auto);
+                for (unsigned i = 0; i < sizeof t / sizeof *t; i++) { tecla(t[i], 1); tecla(t[i], 0); }
+                SDL_Surface *antes = pantalla, *h = SDL_CreateRGBSurface(SDL_SWSURFACE, 752, 560, 32, 0xFF0000, 0xFF00, 0xFF, 0);
+                int g0 = gira;
+                if (h) { pantalla = h; gira = 0; pinta_menu(); SDL_SaveBMP(h, "menu.bmp"); pantalla = antes; gira = g0; SDL_FreeSurface(h); }
+                tecla(SDLK_LCTRL, 1); tecla(SDLK_LCTRL, 0);
+                fprintf(stderr, "[prueba] option à la fin : %d, menu ouvert : %d\n", acel_auto, menu_abierto);
+                return;
+            }
+            if (que == 'm') {  // la memoria del juego, para buscar dónde guarda algo
+                extern uint8_t g_main[0x400000];
+                char n[32]; snprintf(n, sizeof n, "mem_%05u.bin", van);
+                FILE *h = fopen(n, "wb");
+                if (h) { fwrite(g_main, 1, 0x400000, h); fclose(h); }
+                return;
+            }
             ds_pausa(1);
             if (que == 'p') for (int i = 0; i < 40; i++) { Sleep(100); g_actividad++; }
             else {
@@ -513,6 +584,31 @@ static void prueba_etat(void) {
         }
         if (!*p) break;
     }
+}
+
+// Tests : MKDS_PRUEBA_CARRERA, des boutons calés sur le chrono de la course (images depuis le GO).
+// s : A tenu avant le GO ; a : A tenu de 300 à 480 ; b : B tenu de 600 à 660 ; p : pause du jeu à 700, puis A 150 images après
+static uint16_t prueba_carrera(uint16_t in) {
+    static const char *q; static int mirado, van;
+    if (!mirado) { q = getenv("MKDS_PRUEBA_CARRERA"); mirado = 1; }
+    if (!q) return in;
+    extern uint8_t g_main[0x400000];
+    extern int gx_en_captura(void);
+    uint32_t k, t = 0; memcpy(&k, g_main + (0x0217561C & 0x3FFFFF), 4);
+    uint32_t c; memcpy(&c, g_main + (0x021759C0 & 0x3FFFFF), 4);
+    if (k >> 22 != 8 || c >> 22 != 8 || !g_main[(c & 0x3FFFFF) + 0x3D1]) return in;
+    memcpy(&t, g_main + (k & 0x3FFFFF), 4);
+    if (t > 60 * 60 * 60) return in;
+    if (strchr(q, 's') && !t && !gx_en_captura()) in &= ~1;
+    if (strchr(q, 'a') && t >= 300 && t < 480) in &= ~1;
+    if (strchr(q, 'b') && t >= 600 && t < 660) in &= ~2;
+    if (strchr(q, 'p') && t >= 700) {
+        van++;
+        if (van < 6) in &= ~8;
+        if (van >= 150 && van < 156) in &= ~1;
+        if (van == 6 || van == 150 || van == 200) fprintf(stderr, "[carrera] t %u, %d images après la pause\n", t, van);
+    }
+    return in;
 }
 
 void ventana_mensajes(void) {  // une fois par image du jeu
@@ -541,7 +637,16 @@ void ventana_mensajes(void) {  // une fois par image du jeu
         g_lapiz = tocaba = !(in & 1);
         in |= 0xF1;  // croix et A : pour le stylet, pas pour le jeu
     } else if (tocaba) g_lapiz = tocaba = 0;
-    g_keyinput = in & g_guion_in;
+    g_keyinput = acelera(prueba_carrera(in & g_guion_in));
+    static int traza = -1; static uint16_t vista = 0x3FF;  // tests : MKDS_TRAZA_ACEL=1, ce que le jeu voit du bouton A
+    if (traza < 0) traza = getenv("MKDS_TRAZA_ACEL") != NULL;
+    if (traza && (vista ^ g_keyinput) & 1) {
+        extern uint8_t g_main[0x400000];
+        uint32_t k, t = 0; memcpy(&k, g_main + (0x0217561C & 0x3FFFFF), 4);
+        if (k) memcpy(&t, g_main + (k & 0x3FFFFF), 4);
+        fprintf(stderr, "[acel] A %s, course %s, t %u\n", g_keyinput & 1 ? "lâché" : "enfoncé", k ? "oui" : "non", t);
+    }
+    vista = g_keyinput;
     g_keyxy = tec_xy & g_guion_xy;
 }
 
